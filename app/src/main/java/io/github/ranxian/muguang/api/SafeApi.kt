@@ -15,6 +15,7 @@ import io.github.ranxian.muguang.model.CloseOrderResult
 import io.github.ranxian.muguang.model.DownRateResult
 import io.github.ranxian.muguang.model.DeviceInfo
 import io.github.ranxian.muguang.model.GenerateUseCodeResult
+import io.github.ranxian.muguang.model.LaundryDevice
 import io.github.ranxian.muguang.model.LoginData
 import io.github.ranxian.muguang.model.OrderLastBean
 import io.github.ranxian.muguang.model.OrderStatus
@@ -25,6 +26,7 @@ import io.github.ranxian.muguang.model.RechargePayModes
 import io.github.ranxian.muguang.model.UnpaidBill
 import io.github.ranxian.muguang.model.UseCodeData
 import io.github.ranxian.muguang.model.WalletData
+import io.github.ranxian.muguang.model.WashArea
 import io.github.ranxian.muguang.model.WasherMode
 import io.github.ranxian.muguang.model.WasherStartData
 import io.github.ranxian.muguang.model.WasherStatus
@@ -316,6 +318,54 @@ suspend fun QzxyService.getLastOrderByMacSafe(
     getLastOrderByMac(macAddress, if (isHaier) 1 else 0).awaitString(),
     OrderLastBean::class.java
 )
+
+/**
+ * 洗衣房的楼栋 / 楼层清单。
+ *
+ * @param markId 2 = 楼栋列表（此时 [areaId] / [buildingId] 传 0）；3 = 该楼栋的楼层列表
+ */
+suspend fun QzxyService.getWashAreasSafe(
+    markId: Int,
+    areaId: Long = 0,
+    buildingId: Long = 0
+): BaseResponse<List<WashArea>> {
+    val params = linkedMapOf(
+        "markId" to markId.toString(),
+        "areaId" to if (areaId == 0L) "" else areaId.toString(),
+        "buildingId" to if (buildingId == 0L) "" else buildingId.toString(),
+        "childTypeId" to "0"
+    )
+    return parseList(getWashAreas(params).awaitString(), WashArea::class.java)
+}
+
+/**
+ * 某一层洗衣类设备的清单（官方「附近设备」页的数据源）。
+ *
+ * @param childTypeId 0 = 全部类型（洗衣机 / 烘干机 / 洗鞋机）
+ */
+suspend fun QzxyService.getLaundryDevicesSafe(
+    areaId: Long,
+    buildingId: Long,
+    floorId: Long,
+    childTypeId: Int = 0,
+    pageIndex: Int = 1,
+    pageSize: Int = 50
+): BaseResponse<List<LaundryDevice>> {
+    val params = linkedMapOf(
+        "markId" to "3",
+        "areaId" to areaId.toString(),
+        "buildingId" to buildingId.toString(),
+        "floorId" to floorId.toString(),
+        "childTypeId" to childTypeId.toString(),
+        "pageSize" to pageSize.toString(),
+        "pageIndex" to pageIndex.toString()
+    )
+    val resp = parseList(getLaundryDevices(params).awaitString(), LaundryDevice::class.java)
+    // 请求参数里的位置响应不带，回填到每台设备上（去哪一层刷新真实阶段要靠它）
+    return resp.copy(data = resp.data?.map {
+        it.copy(areaId = areaId, buildingId = buildingId, floorId = floorId)
+    })
+}
 
 // ── 残留账单的手动代扣 ──
 

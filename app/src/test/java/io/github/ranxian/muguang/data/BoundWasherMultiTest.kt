@@ -1,6 +1,7 @@
 package io.github.ranxian.muguang.data
 
 import io.github.ranxian.muguang.model.DeviceInfo
+import io.github.ranxian.muguang.model.LaundryDevice
 import io.github.ranxian.muguang.model.OrderLastBean
 import io.github.ranxian.muguang.model.WasherStatus
 import org.junit.Assert.assertEquals
@@ -143,12 +144,104 @@ class BoundWasherMultiTest {
     fun `failed poll keeps last known start`() {
         val t = BoundOrderTracker()
         val t0 = 1_000_000L
-        t.observe(runningOrder("ORD-1", t0 - 60_000), t0)
-        val (midStart, _) = t.observe(runningOrder("ORD-2", t0 + 30_000), t0 + 45_000)
+        // 上一单只剩 5 秒：新单在 45 秒的间隙里出现时它早已自然结束 → 这是亲眼看到的切换
+        t.observe(runningOrder("ORD-1", t0 - 1_795_000), t0)
+        val (midStart, midObserved) = t.observe(runningOrder("ORD-2", t0 + 30_000), t0 + 45_000)
+        assertTrue(midObserved)
         // 下一轮查询失败（null）：不清观测，恢复后还能续上 ORD-2
         val (kept, keptObserved) = t.observe(null, t0 + 90_000)
         assertEquals(midStart, kept)
         assertTrue(keptObserved)
+    }
+
+    @Test
+    fun `failed poll keeps a queue prediction as a prediction`() {
+        val t = BoundOrderTracker()
+        val t0 = 1_000_000L
+        t.observe(runningOrder("ORD-1", t0, modeTimeSec = 1800), t0)
+        val predicted = t.observeStage(runningOrder("ORD-2", t0 + 60_000, modeTimeSec = 1200), t0 + 60_000)
+        assertFalse(predicted.observed)
+        // 查询失败一轮再恢复：启动时刻还在，但仍是预测值（不能因为「还是同一单」就说亲眼观测）
+        val (kept, keptObserved) = t.observe(null, t0 + 120_000)
+        assertEquals(predicted.startMs, kept)
+        assertFalse(keptObserved)
+    }
+
+    // ── 机器阶段观测：楼层清单翻到「洗涤中」= 真正开洗；等待启动的那几眼要记下来 ──
+
+    private fun machine(workStatus: String, isUse: Int = 1) = LaundryDevice(
+        deviceId = 7,
+        deviceName = "洗衣--7栋-1层-102",
+        childTypeId = 1,
+        smallTypeId = 2,
+        macAddress = "AA:BB:CC:DD:EE:01",
+        isUse = isUse,
+        workStatusName = workStatus
+    )
+
+    @Test
+    fun `stage flip to washing pins the real start between two polls`() {
+        val t = BoundOrderTracker()
+        val t0 = 1_000_000L
+        // 第一轮：单已经下了 30 秒，机器还在等人按启动键
+        val waiting = t.observeStage(runningOrder("ORD-1", t0 - 30_000), t0, machine("使用中"))
+        assertFalse(waiting.byStage)
+        assertEquals(0L, waiting.startMs)
+        assertEquals(t0, waiting.notWashingSinceMs)
+        // 40 秒后机器开洗：启动就在这两轮之间
+        val washing = t.observeStage(runningOrder("ORD-1", t0 - 30_000), t0 + 40_000, machine("洗涤中"))
+        assertTrue(washing.byStage)
+        assertTrue(washing.observed)
+        assertEquals(t0 + 20_000L, washing.startMs)
+    }
+
+    @Test
+    fun `machine finishing clears the pinned start`() {
+        val t = BoundOrderTracker()
+        val t0 = 1_000_000L
+        t.observeStage(runningOrder("ORD-1", t0), t0, machine("空闲", isUse = 0))
+        val washing = t.observeStage(runningOrder("ORD-1", t0), t0 + 40_000, machine("洗涤中"))
+        assertTrue(washing.byStage)
+        // 洗完：下一轮没有单了 → 开洗观测作废，不能留给下一单用
+        val done = t.observeStage(null, t0 + 1_800_000, machine("空闲", isUse = 0))
+        assertFalse(done.byStage)
+        assertEquals(0L, done.startMs)
+    }
+
+    @Test
+    fun `not-washing sighting only counts for the order it belonged to`() {
+        val t = BoundOrderTracker()
+        val t0 = 1_000_000L
+        t.observeStage(runningOrder("ORD-1", t0), t0, machine("使用中"))
+        val next = t.observeStage(runningOrder("ORD-2", t0 + 3_600_000), t0 + 3_600_000, machine("洗涤中"))
+        assertEquals(0L, next.notWashingSinceMs)
+    }
+
+    @Test
+    fun `queued prediction stays a prediction on later polls`() {
+        val t = BoundOrderTracker()
+        val t0 = 1_000_000L
+        t.observe(runningOrder("ORD-1", t0, modeTimeSec = 1800), t0)
+        val first = t.observeStage(runningOrder("ORD-2", t0 + 60_000, modeTimeSec = 1200), t0 + 60_000)
+        assertFalse(first.observed)
+        assertEquals(t0 + 1_800_000L, first.queuedUntilMs)
+        // 再看一眼还是同一单：预测值不能升级成「亲眼观测」
+        val later = t.observeStage(runningOrder("ORD-2", t0 + 60_000, modeTimeSec = 1200), t0 + 105_000)
+        assertFalse(later.observed)
+        assertEquals(t0 + 1_800_000L, later.startMs)
+        assertEquals(t0 + 1_800_000L, later.queuedUntilMs)
+        // 前一单的时长过完：不再算排队
+        val running = t.observeStage(runningOrder("ORD-2", t0 + 60_000, modeTimeSec = 1200), t0 + 1_900_000)
+        assertEquals(0L, running.queuedUntilMs)
+    }
+
+    @Test
+    fun `ordinary order switch never reports a queue`() {
+        val t = BoundOrderTracker()
+        val t0 = 1_000_000L
+        t.observe(runningOrder("ORD-1", t0 - 1_795_000), t0)
+        val r = t.observeStage(runningOrder("ORD-2", t0 + 40_000), t0 + 45_000)
+        assertEquals(0L, r.queuedUntilMs)
     }
 
     // ── cardSubline：首页「我的洗衣机」卡片每行的小字 ──
@@ -160,7 +253,14 @@ class BoundWasherMultiTest {
         remainingSec: Int = 0,
         estimated: Boolean = false,
         placedAtMs: Long = 0L,
-        stage: String = "脱水"
+        stage: String = "脱水",
+        stageName: String = "",
+        modeName: String = "",
+        elapsedSec: Int = 0,
+        isFault: Boolean = false,
+        isWaitingStart: Boolean = false,
+        isFinishing: Boolean = false,
+        isQueued: Boolean = false
     ) = BoundWasherView(
         statusLabel = if (!known) "状态未知" else if (isActive) (if (isOwner) "使用中" else "他人使用中") else "空闲",
         stageText = stage,
@@ -169,12 +269,28 @@ class BoundWasherMultiTest {
         isOwner = isOwner,
         known = known,
         remainingIsEstimate = estimated,
-        orderPlacedAtMs = placedAtMs
+        orderPlacedAtMs = placedAtMs,
+        stageName = stageName,
+        modeName = modeName,
+        elapsedSec = elapsedSec,
+        isFault = isFault,
+        isWaitingStart = isWaitingStart,
+        isFinishing = isFinishing,
+        isQueued = isQueued
     )
+
+    /** parse 与 format 都走默认时区，这里同样用默认时区造数，机器时区无关 */
+    private val placedAt: Long = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
+        .parse("2026-10-25 14:32:00")!!.time
 
     @Test
     fun `failed fetch says unknown not idle`() {
         assertEquals("未能获取设备状态", BoundWasherState.cardSubline(view(known = false), 0L, 0L))
+    }
+
+    @Test
+    fun `fault machine is called out even though order apis say idle`() {
+        assertEquals("设备故障 · 暂不可用", BoundWasherState.cardSubline(view(isFault = true), 0L, 0L))
     }
 
     @Test
@@ -191,13 +307,36 @@ class BoundWasherMultiTest {
     }
 
     @Test
-    fun `others order shows placed-at instead of estimated countdown`() {
-        // parse 与 format 都走默认时区，这里同样用默认时区造数，机器时区无关
-        val placed = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
-            .parse("2026-10-25 14:32:00")!!.time
-        val v = view(isOwner = false, remainingSec = 800, estimated = true, placedAtMs = placed)
-        val expected = SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(placed)) + " 下单"
-        assertEquals(expected, BoundWasherState.cardSubline(v, 1_000L, placed + 60_000))
+    fun `others order shows elapsed time instead of estimated countdown`() {
+        // 用户：「要么精准预测时间，要么显示对方已使用时间」——别人的单只有按下单时间
+        // 推出来的估算时（排队单能差十几分钟），不给倒计时，给「已用」
+        val v = view(
+            isOwner = false, remainingSec = 800, estimated = true,
+            placedAtMs = placedAt, stageName = "脱水", elapsedSec = 1063
+        )
+        assertEquals("脱水 · 已用 17:43", BoundWasherState.cardSubline(v, placedAt + 60_000, placedAt + 60_000))
+        // 10 秒过去：「已用」跟着走
+        assertEquals("脱水 · 已用 17:53", BoundWasherState.cardSubline(v, placedAt + 60_000, placedAt + 70_000))
+    }
+
+    @Test
+    fun `others order without elapsed falls back to placed-at`() {
+        // 连下单多久都算不出（两个订单源都没给时长）：只报「几点下单」这个事实
+        val v = view(isOwner = false, remainingSec = 800, estimated = true, placedAtMs = placedAt)
+        assertEquals(
+            SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(placedAt)) + " 下单",
+            BoundWasherState.cardSubline(v, 1_000L, placedAt + 60_000)
+        )
+    }
+
+    @Test
+    fun `others order with machine-observed start gets a real countdown`() {
+        // 轮询亲眼看到机器开洗：剩余按机器进度算，这才是「精准预测时间」
+        val v = view(
+            isOwner = false, remainingSec = 766, estimated = false,
+            placedAtMs = placedAt, stageName = "漂洗中", elapsedSec = 1634
+        )
+        assertEquals("漂洗中 · 已用 27:14 · 剩余 12:46", BoundWasherState.cardSubline(v, 1_000L, 1_000L))
     }
 
     @Test
@@ -207,19 +346,68 @@ class BoundWasherMultiTest {
     }
 
     @Test
+    fun `stage beats mode name as the head`() {
+        val both = view(remainingSec = 605, stageName = "漂洗中", modeName = "标准洗")
+        assertEquals("漂洗中 · 剩余 10:05", BoundWasherState.cardSubline(both, 1_000L, 1_000L))
+        val modeOnly = view(remainingSec = 605, modeName = "标准洗")
+        assertEquals("标准洗 · 剩余 10:05", BoundWasherState.cardSubline(modeOnly, 1_000L, 1_000L))
+    }
+
+    @Test
+    fun `waiting for start has no countdown`() {
+        // 刚下单、机器还没动：倒计时没开始，只报已经等了多久
+        val v = view(isWaitingStart = true, remainingSec = 0, elapsedSec = 120, stage = "")
+        assertEquals("等待启动 · 已下单 02:10", BoundWasherState.cardSubline(v, 1_000L, 11_000L))
+    }
+
+    @Test
+    fun `finishing machine says it is about to be free`() {
+        // 实测：下单后 44.8 分钟机器还在「脱水中」，订单接口已经回空闲
+        val v = view(isFinishing = true, remainingSec = 0, stageName = "脱水中", stage = "")
+        assertEquals("脱水中 · 即将结束", BoundWasherState.cardSubline(v, 0L, 0L))
+    }
+
+    @Test
+    fun `queued order does not pretend the machine is washing it`() {
+        val v = view(isQueued = true, remainingSec = 3000, stageName = "洗涤中", modeName = "标准洗", stage = "")
+        assertEquals("洗涤中 · 本单排队中", BoundWasherState.cardSubline(v, 0L, 0L))
+    }
+
+    @Test
     fun `no remaining falls back to stage text`() {
         assertEquals("脱水", BoundWasherState.cardSubline(view(remainingSec = 0), 0L, 0L))
-        assertEquals(
-            "运行中",
-            BoundWasherState.cardSubline(view(remainingSec = 0, stage = ""), 0L, 0L)
-        )
+        assertEquals("运行中", BoundWasherState.cardSubline(view(remainingSec = 0, stage = ""), 0L, 0L))
     }
 
     @Test
     fun `others order with exact server time still shows countdown`() {
-        // 有的校区 status 对他人订单也回精确剩余秒：那就不退回「下单时间」
+        // 状态层说这个数是精确的（机器观测到的开洗时刻）：那就正常显示
         val v = view(isOwner = false, remainingSec = 300, estimated = false, placedAtMs = 1L)
         assertEquals("剩余 05:00", BoundWasherState.cardSubline(v, 1_000L, 1_000L))
+    }
+
+    @Test
+    fun `paddedClock progress and end-time helpers`() {
+        assertEquals("00:05", BoundWasherState.paddedClock(5))
+        assertEquals("12:05", BoundWasherState.paddedClock(725))
+        assertEquals("1:02:05", BoundWasherState.paddedClock(3725))
+        // 进度 = 已用 / 总时长；排队恒为 0，收尾恒为 1
+        val v = view(remainingSec = 300, elapsedSec = 900).copy(totalSec = 1800)
+        assertEquals(0.5f, BoundWasherState.progress(v, 1_000L, 1_000L), 0.001f)
+        assertEquals(0.55f, BoundWasherState.progress(v, 1_000L, 91_000L), 0.001f)
+        assertEquals(0f, BoundWasherState.progress(v.copy(isQueued = true), 1_000L, 1_000L), 0f)
+        assertEquals(1f, BoundWasherState.progress(v.copy(isFinishing = true), 1_000L, 1_000L), 0f)
+        // 预计结束时刻 = 服务器现在 + 剩余；别人的估算倒计时不给结束时刻
+        assertEquals(
+            SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(placedAt + 300_000L)),
+            BoundWasherState.endHourMinute(v, 1_000L, 1_000L, placedAt)
+        )
+        assertEquals(
+            "",
+            BoundWasherState.endHourMinute(
+                view(isOwner = false, remainingSec = 300, estimated = true), 1_000L, 1_000L, placedAt
+            )
+        )
     }
 
     // washer status 冒烟：保证测试里用的 WasherStatus 语义没漂移

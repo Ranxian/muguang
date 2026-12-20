@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,7 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -30,17 +28,28 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.ranxian.muguang.data.BoundWasherView
 import io.github.ranxian.muguang.model.DeviceInfo
-import io.github.ranxian.muguang.ui.DeviceGlyph
 import io.github.ranxian.muguang.model.WasherMode
 import io.github.ranxian.muguang.ui.design.AmbientGlow
 import io.github.ranxian.muguang.ui.design.Design
 import io.github.ranxian.muguang.ui.design.GlowAlignment
 import io.github.ranxian.muguang.ui.design.SurfaceCard
-import io.github.ranxian.muguang.ui.design.controlShape
 import io.github.ranxian.muguang.ui.theme.AppColors
 import io.github.ranxian.muguang.utils.MoneyFormat
 
+/**
+ * 洗衣机 / 洗鞋机运行页（本机下的单）。
+ *
+ * 重心是时间块（阶段 / 已用 / 剩余 / 预计几点结束），和首页卡片、设备面板共用
+ * [LaundryTimeBlock]——三处口径一致，在哪个入口看到的都是同一组数。
+ * 图标、标题、状态词按设备类型走（洗鞋机不写「洗衣机 · 运行中」）。
+ *
+ * @param stageName 机器自己的阶段（洗涤中 / 漂洗中 / 脱水中；来自楼层设备清单），空 = 没拿到。
+ *   只在没有 [panel] 时用来点亮阶段带
+ * @param panel 本单的状态快照（带机器阶段 / 等待启动，两次刷新之间每秒续走）。
+ *   null = 还没有，用本机计时的两个秒数
+ */
 @Composable
 fun WasherScreen(
     device: DeviceInfo,
@@ -48,7 +57,9 @@ fun WasherScreen(
     stageText: String,
     elapsedSec: Int,
     remainingSec: Int,
-    onMinimizeClick: () -> Unit
+    onMinimizeClick: () -> Unit,
+    stageName: String = "",
+    panel: WasherPanelState? = null
 ) {
     BackHandler(onBack = onMinimizeClick)
 
@@ -64,7 +75,7 @@ fun WasherScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(24.dp),
+                .padding(horizontal = 24.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
@@ -72,62 +83,63 @@ fun WasherScreen(
             // 没有矢量图的类型仍然回退画原 emoji
             Box(
                 modifier = Modifier
-                    .size(132.dp)
+                    .size(104.dp)
                     .clip(CircleShape)
                     .background(Design.palette.surfaceSunken),
                 contentAlignment = Alignment.Center
             ) {
-                DeviceGlyph(device.typeEmoji, emojiSize = 68.sp, iconSize = 72.dp, tint = Design.palette.accent)
+                DeviceGlyph(device.typeEmoji, emojiSize = 56.sp, iconSize = 58.dp, tint = Design.palette.accent)
             }
             Spacer(Modifier.height(10.dp))
+            // 类型词跟设备走：洗鞋机不写「洗衣机」
             Text(
-                "洗衣机 · 运行中",
-                fontSize = 16.sp,
+                "${device.typeName} · 运行中",
+                fontSize = 15.sp,
                 color = AppColors.TextSecondary
             )
             Spacer(Modifier.height(6.dp))
             // ⚠️ 必须显式给颜色：外层只是普通 Box，没有 Material 的 Surface 提供
             // LocalContentColor，默认是纯黑；终端风格画布 #0B1013 上黑字只有 1.1:1。
-            Text(device.displayName, fontSize = 24.sp, fontWeight = FontWeight.Bold,
-                color = Design.palette.ink)
-            Spacer(Modifier.height(18.dp))
+            Text(device.displayName, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                color = Design.palette.ink, textAlign = TextAlign.Center)
+
+            Spacer(Modifier.height(20.dp))
 
             SurfaceCard(
                 modifier = Modifier.fillMaxWidth(),
                 glow = true,
-                contentPadding = 20.dp
+                contentPadding = 18.dp
             ) {
-                    Text(mode.displayName, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Design.palette.ink)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        stageText.ifBlank { mode.displayName },
-                        fontSize = 28.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Design.palette.accent,
-                        textAlign = TextAlign.Center
+                Text(mode.displayName, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Design.palette.ink)
+                Spacer(Modifier.height(12.dp))
+                // 有三路状态就用它（带机器阶段 / 等待启动）；没有就用本机每秒数出来的两个秒数
+                val snapshot = panel
+                if (snapshot != null) {
+                    LaundryTimeBlock(view = snapshot.view, updatedAtMs = snapshot.updatedAtMs, compact = true)
+                } else {
+                    LaundryTimeBlock(
+                        view = BoundWasherView(
+                            statusLabel = "使用中",
+                            stageText = stageText,
+                            remainingSec = remainingSec,
+                            isActive = true,
+                            isOwner = true,
+                            known = true,
+                            modeName = mode.displayName,
+                            stageName = stageName,
+                            elapsedSec = elapsedSec,
+                            totalSec = elapsedSec + remainingSec
+                        ),
+                        updatedAtMs = 0L,
+                        compact = true
                     )
-                    Spacer(Modifier.height(16.dp))
-                    LaundryStageStrip(
-                        stages = listOf("洗涤", "漂洗", "脱水"),
-                        current = stageText
-                    )
-                    Spacer(Modifier.height(18.dp))
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly
-                    ) {
-                        StatBlock("已运行", formatClock(elapsedSec))
-                        StatBlock(
-                            "预计剩余",
-                            if (remainingSec > 0) formatClock(remainingSec) else "以设备为准"
-                        )
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        "预扣 ${MoneyFormat.withSymbol(device.withholdMoney)}",
-                        fontSize = 13.sp,
-                        color = Design.palette.inkMuted
-                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "预扣 ${MoneyFormat.withSymbol(device.withholdMoney)}",
+                    fontSize = 13.sp,
+                    color = Design.palette.inkMuted
+                )
             }
 
             Spacer(Modifier.height(24.dp))
@@ -150,47 +162,4 @@ fun WasherScreen(
             )
         }
     }
-}
-
-@Composable
-private fun LaundryStageStrip(stages: List<String>, current: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        stages.forEach { stage ->
-            val active = current.contains(stage)
-            Surface(
-                modifier = Modifier.weight(1f),
-                shape = controlShape(),
-                color = if (active) Design.palette.accent.copy(alpha = 0.16f)
-                else Design.palette.canvas.copy(alpha = 0.55f)
-            ) {
-                Text(
-                    stage,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                    textAlign = TextAlign.Center,
-                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                    // 未激活的步骤用 inkMuted 而不是 inkSubtle：inkSubtle 只是 3:1 的
-                    // 图形/大字级，13sp 正文压在上面读不清
-                    color = if (active) Design.palette.accent else Design.palette.inkMuted,
-                    fontSize = 13.sp
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatBlock(label: String, value: String) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        // 同上：没有 Surface 提供内容色，深色风格下必须用 ink 才不会变成黑字压黑底
-        Text(value, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Design.palette.ink)
-        Text(label, fontSize = 12.sp, color = AppColors.TextSecondary)
-    }
-}
-
-private fun formatClock(totalSec: Int): String {
-    val safe = totalSec.coerceAtLeast(0)
-    return "%02d:%02d".format(safe / 60, safe % 60)
 }

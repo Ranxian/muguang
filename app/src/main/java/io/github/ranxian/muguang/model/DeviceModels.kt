@@ -54,7 +54,18 @@ data class DeviceInfo(
      */
     val devTypeStatus: Int? = null,
     val childTypeId: Int? = null,
-    val bindDeviceSnCode: String? = null
+    val bindDeviceSnCode: String? = null,
+    /**
+     * 设备所在的区域 / 楼栋 / 楼层（`device/info/mac` 与楼层设备列表都带）。
+     * 用来定位「洗衣房」里这台设备在哪一层——绑定洗衣机的真实阶段
+     * （洗涤中 / 漂洗中 / 脱水中 / 异常）来自那一层的设备清单。
+     * 老绑定记录里没有这几项（null），用到的地方都要按「未知位置」兜底。
+     */
+    val areaId: Long? = null,
+    val buildingId: Long? = null,
+    val buildingName: String? = null,
+    val floorId: Long? = null,
+    val floorName: String? = null
 ) {
     /**
      * 是否属于「只能靠手机蓝牙直连控制」的水表。
@@ -92,9 +103,40 @@ data class DeviceInfo(
     val isWasher: Boolean get() =
         bigTypeId == 6 ||
             deviceName.contains("洗衣机") ||
-            deviceName.contains("洗烘")
+            deviceName.contains("洗烘") ||
+            isShoeWasher
 
     val isLaundry: Boolean get() = isWasher
+
+    /**
+     * 洗鞋机。官方 6.5.29 `DeviceOrderWashAdapter` 用 `childTypeId` 区分洗衣类设备：
+     * **1 洗衣机 / 2 烘干机 / 3 洗鞋机**；实测某校洗鞋机为
+     * `洗鞋--7栋-1层-1`、`childTypeId=3`、`smallTypeId=3`（「洗鞋」）、`bigTypeId=6`。
+     *
+     * 判据：小类名 / 设备名前缀直接指向洗鞋的，无条件认；`childTypeId == 3` 只在
+     * 大类确属洗烘设备（`bigTypeId == 6`）时才算——别的设备大类里这个编号
+     * 是什么意思没有样本，不能拿来当洗衣类设备的证据。
+     */
+    val isShoeWasher: Boolean get() =
+        smallTypeName?.contains("洗鞋") == true ||
+            deviceName.startsWith("洗鞋") ||
+            (childTypeId == 3 && bigTypeId == 6)
+
+    /** 烘干机（官方 `childTypeId=2`）。只做识别与标注，下单链路与洗衣机同一条 */
+    val isDryer: Boolean get() =
+        !isShoeWasher && (
+            smallTypeName?.contains("烘干") == true ||
+                deviceName.startsWith("烘干") ||
+                deviceName.startsWith("干衣") ||
+                (childTypeId == 2 && bigTypeId == 6)
+            )
+
+    /** 洗衣类设备的统称：洗衣机 / 洗鞋机 / 烘干机 */
+    val laundryTypeName: String get() = when {
+        isShoeWasher -> "洗鞋机"
+        isDryer -> "烘干机"
+        else -> "洗衣机"
+    }
 
     /**
      * 是否是寝室里的**淋浴热水器**（`热水器-…` / `热水表-…` / `热水变-…`）。
@@ -110,7 +152,17 @@ data class DeviceInfo(
     val isShowerHeater: Boolean get() =
         !isDrinkingWater && !isWasher && !deviceName.startsWith("洗手台")
 
-    val displayName: String get() = formatDeviceName(deviceName)
+    /**
+     * 界面显示名。
+     *
+     * 普通洗衣机只留位置（`洗衣--7栋-1层-102` → `7栋 1层 102`，图标已经说明它是洗衣机）；
+     * 洗鞋机 / 烘干机把类型写回名字——它们和同层的洗衣机是并列的几种设备，
+     * 只显示 `7栋 1层 1` 的话，用户分不清那是一台洗衣机还是别的什么。
+     */
+    val displayName: String get() {
+        val location = formatDeviceName(deviceName)
+        return if (isShoeWasher || isDryer) "$laundryTypeName · $location" else location
+    }
     val locationOnly: String get() = displayName
 
     /**
@@ -151,13 +203,14 @@ data class DeviceInfo(
     /** 设备类型名称 */
     val typeName: String get() = when {
         isDrinkingWater -> "饮水机"
-        isWasher -> "洗衣机"
+        isWasher -> laundryTypeName
         deviceName.startsWith("洗手台") -> "洗手台"
         else -> "热水器"
     }
 
     val typeEmoji: String get() = when {
         isDrinkingWater -> if (isHotWater) "♨️" else "❄️"
+        isShoeWasher -> "👟"
         isWasher -> "🧺"
         deviceName.startsWith("洗手台") -> "🪥"
         else -> "🚿"
@@ -169,7 +222,7 @@ data class DeviceInfo(
      */
     val typeLabel: String get() = when {
         isDrinkingWater -> if (isHotWater) "直饮水机 · 热水" else "直饮水机 · 冷水"
-        isWasher -> "洗衣机"
+        isWasher -> laundryTypeName
         deviceName.startsWith("洗手台") -> "洗手台热水器"
         else -> "卫生间热水器"
     }
@@ -190,6 +243,8 @@ data class DeviceInfo(
 
     val statusText: String get() = when {
         isDrinkingWater -> if (isHotWater) "正在接热水" else "正在接凉水"
+        isShoeWasher -> "正在洗鞋"
+        isDryer -> "正在烘干"
         isWasher -> "正在洗衣"
         deviceName.startsWith("洗手台") -> "正在洗漱中"
         else -> "正在沐浴中"
@@ -211,7 +266,8 @@ data class DeviceInfo(
                 .replace(Regex("^(平衡|直饮水?机?)[- ]*"), "")
                 // 3. 洗手台前缀
                 .replace(Regex("^洗手台\\d*[- ]*"), "")
-                .replace(Regex("^(洗衣机|洗烘机)[- ]*"), "")
+                // 4. 洗衣类前缀（见 [LAUNDRY_PREFIX]：`洗衣机-` 与 `洗衣--` 两种命名都认）
+                .replace(LAUNDRY_PREFIX, "")
                 .replace(Regex("[- ](直饮)?(开水|冷水|热水|温水)$"), "")
                 .replace(Regex("-\\d+层-"), "-")
                 .replace(Regex("洗手台$"), "房")
@@ -221,21 +277,44 @@ data class DeviceInfo(
         }
 
         /**
-         * 开头的设备类型：`热水表-` / `热水变-` / `洗手台54-` / `直饮冷水-` …
+         * 设备类型词，`roomKey` / `inSameRoom` 剥前缀用的那一份。
+         * ⚠️ 改这里要同步看 [LAUNDRY_PREFIX] 的说明。
+         */
+        private const val TYPE_WORDS =
+            "热水[器表变]|洗手台\\d*|洗衣机|洗烘机|洗鞋机|烘干机|干衣机|" +
+                "直饮(?:开水|冷水|热水|温水)|开水机?|冷水|温水|平衡|直饮水?机?"
+
+        /**
+         * 洗衣类设备的类型前缀，[formatDeviceName] 第 4 步用。两种命名都要认：
+         *
+         * - `洗衣机-3F-02` / `洗烘机-…`：带「机」字，分隔符可有可无（老写法保持不变）；
+         * - `洗衣--7栋-1层-102` / `洗鞋--7栋-1层-1`：**没有「机」字、双横线**。
+         *   实测某校（吉安幼专）全部洗衣类设备都是这种命名——只认「洗衣机」的话前缀
+         *   剥不掉，首页会显示「洗衣  7栋 1层 102」，寝室筛选的键也只能靠尾部匹配蒙对。
+         *
+         * ⚠️ 裸类型词（`洗衣` / `洗鞋` …）后面必须**至少一个分隔符**才算前缀：
+         * 「洗衣房-3号机」这类公共洗衣房设备名里的「洗衣」不是类型前缀，
+         * 剥了会改变它的寝室键，原本被寝室筛选挡在外面的机器会全部冒出来。
+         */
+        private val LAUNDRY_PREFIX = Regex(
+            "^(?:洗衣机|洗烘机|洗鞋机|烘干机|干衣机)[- ]*|(?:洗衣|洗烘|洗鞋|烘干|干衣)[-]+"
+        )
+
+        /**
+         * 开头的设备类型：`热水表-` / `热水变--` / `洗手台54-` / `直饮冷水-` / `洗衣--` …
          *
          * ⚠️ 这个正则必须和 [formatDeviceName] 的第 1 条保持一致。
          * 少剥一种前缀，那台设备的 [roomKey] 就会和同寝室另一台设备对不上，
          * 表现为**绑定寝室后那台设备被筛掉、列表里看不到**。
          */
         private val ROOM_PREFIX = Regex(
-            "^(热水[器表变]|洗手台\\d*|洗衣机|洗烘机|" +
-                "直饮(?:开水|冷水|热水|温水)|开水机?|冷水|温水|平衡|直饮水?机?)[- ]*"
+            "^(?:(?:$TYPE_WORDS)[- ]*|(?:洗衣|洗烘|洗鞋|烘干|干衣)[-]+)"
         )
 
         /** 结尾的设备类型：`…-320洗手台` / `…-320热水表` */
         private val ROOM_SUFFIX = Regex(
             "[- ]*(?:热水器|热水表|洗手台|卫生间|洗漱台|浴室|淋浴间|淋浴" +
-                "|饮水机|直饮水|开水机|开水器|水龙头|水房|洗衣机|洗烘机)$"
+                "|饮水机|直饮水|开水机|开水器|水龙头|水房|洗衣机|洗烘机|洗鞋机|烘干机)$"
         )
 
         /**

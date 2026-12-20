@@ -51,13 +51,18 @@ import io.github.ranxian.muguang.data.ShowerEvents
 import io.github.ranxian.muguang.data.SettlementReconciler
 import io.github.ranxian.muguang.data.WasherController
 import io.github.ranxian.muguang.data.WasherStartOutcome
+import io.github.ranxian.muguang.data.LaundryFloorCache
+import io.github.ranxian.muguang.data.LaundryList
 import io.github.ranxian.muguang.service.ShowerWatchService
 import io.github.ranxian.muguang.widget.MuguangWidget
 import io.github.ranxian.muguang.model.AccountInfo
 import io.github.ranxian.muguang.model.ActiveOrder
 import io.github.ranxian.muguang.model.CachedBill
 import io.github.ranxian.muguang.model.CachedDevice
+import io.github.ranxian.muguang.model.LaundryDevice
+import io.github.ranxian.muguang.model.WashArea
 import io.github.ranxian.muguang.model.matchWasherMode
+import io.github.ranxian.muguang.model.toDeviceInfo
 import io.github.ranxian.muguang.model.UseCodeData
 import io.github.ranxian.muguang.model.BillItem
 import io.github.ranxian.muguang.model.DeviceInfo
@@ -286,6 +291,14 @@ class MainViewModel : ViewModel() {
     var washerStageText by mutableStateOf("")
         private set
 
+    /**
+     * 正在跑的这一单，机器自己的阶段（洗涤中 / 漂洗中 / 脱水中；来自楼层设备清单）。
+     * [washerStageText] 是订单接口的阶段文案，拿不到时只有模式名——用机器阶段才能
+     * 把「洗涤 → 漂洗 → 脱水」那条进度带点亮。空 = 还没拿到。
+     */
+    var washerStageName by mutableStateOf("")
+        private set
+
     var washerRemainingSec by mutableStateOf(0)
         private set
 
@@ -343,6 +356,49 @@ class MainViewModel : ViewModel() {
      */
     private val boundTrackers = mutableMapOf<String, BoundOrderTracker>()
     private var boundPollJob: Job? = null
+
+    // ── 洗衣房：服务端的楼栋 / 楼层 / 设备清单 ──
+    //
+    // 「附近设备」靠蓝牙扫描，只能发现站在旁边的那几台；洗衣房的洗鞋机、隔壁层的
+    // 洗衣机要么扫不到，要么被寝室筛选挡在外面。官方「附近设备」页走的是服务端清单
+    // （按楼栋 / 楼层），不看距离，新装的设备服务端一登记就能看到——这里接同一组接口。
+    /** 楼栋列表（`markId=2`） */
+    val washBuildings = mutableStateListOf<WashArea>()
+    /** 每栋的楼层（`markId=3`），键是 buildingId */
+    val washFloors = mutableStateMapOf<Long, List<WashArea>>()
+    var selectedWashBuildingId by mutableStateOf<Long?>(null)
+        private set
+    var selectedWashFloorId by mutableStateOf<Long?>(null)
+        private set
+    /** 当前选中楼层的设备清单 */
+    val laundryDevices = mutableStateListOf<LaundryDevice>()
+    var laundryLoading by mutableStateOf(false)
+        private set
+    /**
+     * 服务端说这个学校没有洗衣房（楼栋列表为空 / 回错误码）：入口要隐藏。
+     * ⚠️ 只在「服务端明确说了、且本地一台都没缓存过」时才置位——网络异常不算，
+     * 那种情况入口保留、下一次照常重试。隐藏也不是永久的：过了 [laundryRecheckMs] 再探一次。
+     */
+    var laundryUnavailable by mutableStateOf(false)
+        private set
+    private var laundryRejectedAtMs = 0L
+    private val laundryRecheckMs = 5 * 60_000L
+    /** 最近一次清单没拿到（网络 / 服务端错误）：界面提示稍后自动重试，已有清单不清空 */
+    var laundryLoadFailed by mutableStateOf(false)
+        private set
+    /** 清单最近一次成功刷新的本机时刻（界面显示「x 秒前更新」用） */
+    var laundryUpdatedAtMs by mutableStateOf(0L)
+        private set
+    /**
+     * 按楼层缓存设备清单：绑定洗衣机的轮询 5 秒一轮，机器阶段没必要每轮重拉；
+     * 同一层的设备共用一份。
+     */
+    private val laundryFloorCache = LaundryFloorCache()
+    /** 每台设备最近一次拿到的机器状态（键是规范化 MAC）——设备面板打开时直接有状态可显示 */
+    val laundryStageByMac = mutableStateMapOf<String, LaundryDevice>()
+    private var laundryLoadSeq = 0
+    /** 已经试过「重查设备信息补楼栋楼层」的设备（按 snCode），每次进程一次 */
+    private val locationProbed = mutableSetOf<String>()
 
     /**
      * 设备归属（按 snCode 索引）。
@@ -461,6 +517,12 @@ class MainViewModel : ViewModel() {
     fun isBoundWasher(snCode: String): Boolean =
         snCode.isNotBlank() && boundWashers.any { it.snCode == snCode }
 
+    /** 按 MAC 找绑定的洗衣机。洗衣房清单里没有 SN，老绑定记录的 SN 要等设备信息回来才有 */
+    fun boundWasherForMac(mac: String?): DeviceInfo? {
+        val key = MacFormat.normalize(mac ?: "") ?: return null
+        return boundWashers.firstOrNull { MacFormat.normalize(it.macAddress) == key }
+    }
+
     /**
      * 仅供 debug 预览（src/debug 的 PreviewActivity）灌假绑定状态；
      * 正式代码一律走 [bindWasher] / [refreshBoundWashers]，状态只能来自服务端。
@@ -483,6 +545,31 @@ class MainViewModel : ViewModel() {
     }
 
     /**
+     * 仅供 debug 预览灌一份洗衣房清单（楼栋 / 楼层 / 当前楼层的设备）；
+     * 正式代码一律走 [loadLaundryRoom]，清单只能来自服务端。
+     */
+    fun previewSetLaundryRoom(
+        buildings: List<WashArea>,
+        floors: Map<Long, List<WashArea>>,
+        buildingId: Long,
+        floorId: Long,
+        devices: List<LaundryDevice>
+    ) {
+        washBuildings.clear()
+        washBuildings.addAll(buildings)
+        washFloors.clear()
+        washFloors.putAll(floors)
+        selectedWashBuildingId = buildingId
+        selectedWashFloorId = floorId
+        laundryDevices.clear()
+        laundryDevices.addAll(devices)
+        devices.forEach { laundryStageByMac[macKey(it.macAddress)] = it }
+        laundryUpdatedAtMs = System.currentTimeMillis()
+        laundryUnavailable = false
+        laundryLoadFailed = false
+    }
+
+    /**
      * 绑定一台洗衣机。只接受 `isLaundry` 的设备——避免把热水器/饮水机绑成「我的洗衣机」，
      * 之后每次刷新都拿错设备去查状态。
      *
@@ -491,11 +578,11 @@ class MainViewModel : ViewModel() {
      */
     fun bindWasher(device: DeviceInfo) {
         if (!device.isLaundry) {
-            toastMessage = "只有洗衣机可以绑定"
+            toastMessage = "只有洗衣类设备可以绑定"
             return
         }
         if (device.snCode.isBlank()) {
-            toastMessage = "设备缺少 SN 码，无法绑定"
+            toastMessage = "设备信息还没读完，稍等一下再试"
             return
         }
         if (isBoundWasher(device.snCode)) {
@@ -503,17 +590,20 @@ class MainViewModel : ViewModel() {
             return
         }
         if (!canBindMoreWashers) {
-            toastMessage = "最多同时绑定 ${BoundWasherStore.MAX_BINDINGS} 台洗衣机，请先解绑一台"
+            toastMessage = "最多同时绑定 ${BoundWasherStore.MAX_BINDINGS} 台，请先解绑一台"
             return
         }
         val next = boundWashers + device
         saveBoundWashers(next)
         boundWashers = next
+        // 刚绑上先用机器清单里的状态顶一下（从洗衣房绑的设备当场就有「空闲 / 洗涤中」可看），
+        // 紧接着 refreshBoundWashers 会用三路数据覆盖
         boundWasherViews[device.snCode] = BoundWasherState.from(
             status = null,
             sessionStartedAtMs = null,
-            nowMs = System.currentTimeMillis(),
-            failed = false
+            nowMs = NetworkModule.serverNowMs(),
+            failed = false,
+            deviceStage = laundryStageByMac[macKey(device.macAddress)]
         )
         boundWasherUpdatedAtMs[device.snCode] = System.currentTimeMillis()
         toastMessage = "已绑定「${device.displayName}」"
@@ -624,7 +714,7 @@ class MainViewModel : ViewModel() {
         )
     }
 
-    /** 单台设备的双查 + 观测更新；异常只污染这一台的槽位，不拖垮另一台 */
+    /** 单台设备的三查（本机视角 + 设备视角 + 机器视角）+ 观测更新；异常只污染这一台的槽位 */
     private suspend fun refreshOneBoundWasher(device: DeviceInfo) {
         try {
             val status = WasherController.status(device)
@@ -632,22 +722,28 @@ class MainViewModel : ViewModel() {
             // 他人订单缺 typeName/modeTime 时，用订单价格/模式编号对模式表反查补全：
             // 「对面用什么模式」和估算剩余的分母都靠它
             lastOrder = lastOrder?.let { fillOrderModeFromPrice(it, device) }
+            // 机器视角：真实阶段 / 故障 / 排队（楼层清单，10 秒缓存，同层设备共用）
+            val stage = stageFor(device)
             val nowMs = NetworkModule.serverNowMs()
             val startedAt = activeWasherSession
                 ?.takeIf { it.device.snCode == device.snCode }
                 ?.startedAtMs
 
             val tracker = boundTrackers.getOrPut(device.snCode) { BoundOrderTracker() }
-            val (observedStart, startObserved) = tracker.observe(lastOrder, nowMs)
+            val observation = tracker.observeStage(lastOrder, nowMs, stage)
             val view = BoundWasherState.from(
                 status = status,
                 lastOrder = lastOrder,
                 sessionStartedAtMs = startedAt,
                 nowMs = nowMs,
-                failed = status == null && lastOrder == null,
+                failed = status == null && lastOrder == null && stage == null,
                 myAccountId = NetworkModule.authFields()["accountId"],
-                startedAtOverrideMs = observedStart,
-                startIsObserved = startObserved
+                startedAtOverrideMs = observation.startMs.takeIf { it > 0L },
+                startIsObserved = observation.observed,
+                startByStage = observation.byStage,
+                deviceStage = stage,
+                notWashingSinceMs = observation.notWashingSinceMs,
+                queuedUntilMs = observation.queuedUntilMs
             )
             boundWasherViews[device.snCode] = view
             // ⚠️ 这里存**本机**接收时刻，不存 nowMs（服务器时钟）。
@@ -659,18 +755,21 @@ class MainViewModel : ViewModel() {
             AppLogger.w(
                 "BOUND ${device.snCode} label=${view.statusLabel}" +
                     " remain=${view.remainingSec}s estimate=${view.remainingIsEstimate}" +
+                    " observed=${view.remainingIsObserved} elapsed=${view.elapsedSec}s total=${view.totalSec}s" +
+                    " stage=${view.stageName} wait=${view.isWaitingStart} fault=${view.isFault} finish=${view.isFinishing}" +
                     " | srvNow=$nowMs offset=${NetworkModule.serverClockOffset()}ms" +
                     " | status.time=${status?.time} status.modeTime=${status?.modeTime}" +
                     " status.owner=${status?.isOwner} status.display=${status?.liquidOrderStatusDisplay}" +
                     " | order.key=${lastOrder?.orderKey?.take(12)} order.modeTime=${lastOrder?.modeTime}" +
                     " order.status=${lastOrder?.liquidOrderStatus} order.consumeDate=${lastOrder?.consumeDate}" +
-                    " order.account=${lastOrder?.accountId} observedStart=$observedStart observed=$startObserved"
+                    " order.account=${lastOrder?.accountId} machine=${stage?.let { "${it.stageText}/use=${it.isUse}" }}" +
+                    " start=${observation.startMs} byStage=${observation.byStage} observed=${observation.observed}"
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             AppLogger.e("刷新绑定洗衣机状态失败（${device.snCode}）", e)
-            // 两条渠道都挂了才叫失败；失败只落「状态未知」，绝不能落「空闲」
+            // 三条渠道都挂了才叫失败；失败只落「状态未知」，绝不能落「空闲」
             boundWasherViews[device.snCode] = BoundWasherState.from(
                 status = null,
                 sessionStartedAtMs = null,
@@ -679,6 +778,102 @@ class MainViewModel : ViewModel() {
             )
             boundWasherUpdatedAtMs[device.snCode] = System.currentTimeMillis()
         }
+    }
+
+    /**
+     * 运行页用的状态快照：这台绑定了就用绑定槽位（三路数据、一直在轮询）；
+     * 没绑定就用 3 秒轮询的本机视角状态 + 机器清单里的阶段拼一份。
+     * 没绑定的那条路刻意用**本机时钟**：会话起点 `startedAtMs` 是本机记的，两边要同一时钟。
+     */
+    fun runningWasherPanel(): WasherPanelState? {
+        val session = activeWasherSession ?: return null
+        boundWasherViews[session.device.snCode]
+            ?.takeIf { isBoundWasher(session.device.snCode) }
+            ?.let { return WasherPanelState(it, boundWasherUpdatedAtMs[session.device.snCode] ?: 0L) }
+        val status = washerStatus ?: return null
+        val updatedAt = washerRemainingUpdatedAtMs
+        return WasherPanelState(
+            BoundWasherState.from(
+                status = status,
+                sessionStartedAtMs = session.startedAtMs,
+                nowMs = System.currentTimeMillis(),
+                deviceStage = laundryStageByMac[macKey(session.device.macAddress)]
+            ),
+            updatedAt
+        )
+    }
+
+    // ── 机器视角：这台设备在楼层清单里的状态 ──
+
+    private fun macKey(mac: String?): String = MacFormat.normalize(mac ?: "") ?: mac.orEmpty()
+
+    private fun sameMachine(macA: String?, macB: String?): Boolean {
+        val a = MacFormat.normalize(macA ?: "")
+        val b = MacFormat.normalize(macB ?: "")
+        return if (a != null && b != null) a == b else macA != null && macA == macB
+    }
+
+    /**
+     * 这台设备的机器状态（楼层清单里的那一行）。定位顺序：
+     * 1. 设备自己带的楼栋 / 楼层（`device/info/mac` 会给）；
+     * 2. 老绑定记录没有这两项 → 重查一次设备信息补上并落盘；
+     * 3. 还是不行 → 已经拉下来的洗衣房清单里按 MAC 找。
+     * 都拿不到返回 null（只是少了真实阶段，其余功能不受影响）。
+     */
+    private suspend fun stageFor(device: DeviceInfo): LaundryDevice? {
+        var located = device
+        if (located.floorId == null || located.buildingId == null || located.areaId == null) {
+            located = refreshBoundDeviceLocation(located) ?: device
+        }
+        val areaId = located.areaId
+        val buildingId = located.buildingId
+        val floorId = located.floorId
+        if (areaId != null && buildingId != null && floorId != null) {
+            val key = laundryFloorCache.key(areaId, buildingId, floorId)
+            val now = System.currentTimeMillis()
+            if (!laundryFloorCache.isFresh(key, now)) {
+                val result = WasherController.floorDevices(areaId, buildingId, floorId)
+                laundryFloorCache.put(key, (result as? LaundryList.Ok)?.items, now)
+            }
+            laundryFloorCache.get(key)
+                ?.firstOrNull { sameMachine(it.macAddress, located.macAddress) }
+                ?.let { return it }
+        }
+        return laundryStageByMac[macKey(located.macAddress)]
+    }
+
+    /**
+     * 老绑定记录里没有楼栋 / 楼层：重查一次设备信息补上并落盘（只补这一台，不动绑定顺序）。
+     * 查不到、或服务端也没给楼层，就返回 null——定位不到只是拿不到机器阶段。
+     */
+    private suspend fun refreshBoundDeviceLocation(device: DeviceInfo): DeviceInfo? {
+        if (device.macAddress.isBlank()) return null
+        // 每台设备每次进程只试一次：服务端不给楼栋楼层的老校区，不能让 5 秒一轮的
+        // 绑定轮询每次都去重查设备信息
+        if (!locationProbed.add(device.snCode)) return null
+        val resp = try {
+            DeviceInfoCache.load(device.macAddress, force = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        val fresh = resp.data ?: return null
+        if (fresh.floorId == null || fresh.buildingId == null) return null
+        val merged = device.copy(
+            areaId = fresh.areaId,
+            buildingId = fresh.buildingId,
+            buildingName = fresh.buildingName,
+            floorId = fresh.floorId,
+            floorName = fresh.floorName
+        )
+        val idx = boundWashers.indexOfFirst { it.snCode == device.snCode }
+        if (idx >= 0) {
+            val next = boundWashers.toMutableList().also { it[idx] = merged }
+            saveBoundWashers(next)
+            boundWashers = next
+        }
+        return merged
     }
 
     /**
@@ -717,6 +912,259 @@ class MainViewModel : ViewModel() {
             boundWasherUpdatedAtMs[device.snCode] = System.currentTimeMillis()
         }
         if (restored.isNotEmpty()) refreshBoundWashers()
+    }
+
+    // ── 洗衣房：按楼栋 / 楼层浏览全部洗衣设备（不看距离，新装的设备也能看到） ──
+
+    private var laundryJob: Job? = null
+
+    /** 设备面板打开时给「没绑定」的洗衣设备补查的一次订单快照（已用 / 剩余要靠它） */
+    private var laundryProbe: LaundryProbe? = null
+
+    private data class LaundryProbe(
+        val device: DeviceInfo,
+        val view: BoundWasherView,
+        val updatedAtMs: Long
+    )
+
+    /**
+     * 拉洗衣房清单。第一次调用依次取楼栋 → 楼层 → 设备；之后只刷新当前楼层的设备。
+     *
+     * 用户没选过时落在「我的设备」所在的楼栋楼层（热水器 / 洗衣机带楼栋信息时），
+     * 否则第一栋第一层。重复调用会顶掉上一次还没跑完的请求——切换楼栋时旧结果不能盖掉新的。
+     */
+    fun loadLaundryRoom(force: Boolean = false) {
+        // debug 预览灌的是假设备，不联网
+        if (previewFreezeBoundRefresh) return
+        // 服务端拒绝过：入口先隐藏，过了冷静期再探一次（万一只是服务端抽风）
+        if (laundryUnavailable && !force &&
+            System.currentTimeMillis() - laundryRejectedAtMs < laundryRecheckMs
+        ) return
+        val seq = ++laundryLoadSeq
+        val requestProject = NetworkModule.currentProjectId()
+        laundryLoading = true
+        laundryJob?.cancel()
+        laundryJob = sessionScope().launch {
+            try {
+                if (washBuildings.isEmpty()) {
+                    when (val buildings = WasherController.washAreas(markId = 2)) {
+                        is LaundryList.Ok -> {
+                            if (staleLaundry(seq, requestProject)) return@launch
+                            if (buildings.items.isEmpty()) {
+                                // 服务端确认这个学校没有洗衣房：入口隐藏
+                                rejectLaundryRoom()
+                                return@launch
+                            }
+                            washBuildings.clear()
+                            washBuildings.addAll(buildings.items)
+                            washFloors.clear()
+                        }
+                        // 服务端回错误码：和「没有」同样处理，但留一条冷静期后重探的路
+                        is LaundryList.Rejected -> {
+                            if (staleLaundry(seq, requestProject)) return@launch
+                            rejectLaundryRoom()
+                            return@launch
+                        }
+                        // 网络异常：入口保留，下一次打开照常重试——启动时断一下网
+                        // 就整个会话看不到洗衣房，是以前的真实行为
+                        is LaundryList.Unreachable -> {
+                            if (staleLaundry(seq, requestProject)) return@launch
+                            laundryLoadFailed = true
+                            return@launch
+                        }
+                    }
+                }
+                val buildingId = selectedWashBuildingId
+                    ?.takeIf { id -> washBuildings.any { it.buildingId == id } }
+                    ?: preferredBoundDevice()?.buildingId
+                    ?: washBuildings.first().buildingId
+                selectedWashBuildingId = buildingId
+                val areaId = washBuildings.firstOrNull { it.buildingId == buildingId }?.areaId ?: 0L
+                val floors = floorsFor(areaId, buildingId, seq, requestProject) ?: return@launch
+                val floorId = selectedWashFloorId
+                    ?.takeIf { id -> floors.any { it.floorId == id } }
+                    ?: preferredBoundDevice()?.takeIf { it.buildingId == buildingId }?.floorId
+                        ?.takeIf { id -> floors.any { it.floorId == id } }
+                    ?: floors.first().floorId
+                selectedWashFloorId = floorId
+                val devices = WasherController.floorDevices(areaId, buildingId, floorId)
+                if (staleLaundry(seq, requestProject)) return@launch
+                val list = (devices as? LaundryList.Ok)?.items
+                if (list == null) {
+                    // 没拿到：保留上一次的清单，别把列表清成「没有设备」
+                    laundryLoadFailed = laundryDevices.isEmpty()
+                    return@launch
+                }
+                val key = laundryFloorCache.key(areaId, buildingId, floorId)
+                laundryFloorCache.put(key, list, System.currentTimeMillis())
+                laundryDevices.clear()
+                laundryDevices.addAll(list)
+                list.forEach { laundryStageByMac[macKey(it.macAddress)] = it }
+                laundryUpdatedAtMs = System.currentTimeMillis()
+                laundryUnavailable = false
+                laundryLoadFailed = false
+            } finally {
+                if (seq == laundryLoadSeq) laundryLoading = false
+            }
+        }
+    }
+
+    /** 服务端说「没有 / 不给」：本地一台都没缓存过才隐藏入口；已有数据时不改判 */
+    private fun rejectLaundryRoom() {
+        if (washBuildings.isEmpty()) {
+            laundryUnavailable = true
+            laundryRejectedAtMs = System.currentTimeMillis()
+        }
+        laundryLoadFailed = false
+    }
+
+    /** 请求发出后项目被切换 / 又发了新请求：这一份结果不能再用 */
+    private fun staleLaundry(seq: Int, requestProject: String): Boolean =
+        seq != laundryLoadSeq || NetworkModule.currentProjectId() != requestProject
+
+    /** 「我的设备」里第一台带楼栋信息的（热水器优先）——洗衣房默认落在它的楼栋楼层 */
+    private fun preferredBoundDevice(): DeviceInfo? =
+        (listOfNotNull(boundHeater) + boundWashers).firstOrNull { it.buildingId != null && it.floorId != null }
+
+    private suspend fun floorsFor(
+        areaId: Long,
+        buildingId: Long,
+        seq: Int,
+        requestProject: String
+    ): List<WashArea>? {
+        washFloors[buildingId]?.let { return it }
+        val result = WasherController.washAreas(markId = 3, areaId = areaId, buildingId = buildingId)
+        if (staleLaundry(seq, requestProject)) return null
+        val floors = (result as? LaundryList.Ok)?.items
+        if (floors != null) washFloors[buildingId] = floors
+        else laundryLoadFailed = washFloors[buildingId] == null
+        return washFloors[buildingId]
+    }
+
+    fun selectWashBuilding(buildingId: Long) {
+        if (selectedWashBuildingId == buildingId) return
+        selectedWashBuildingId = buildingId
+        selectedWashFloorId = null
+        laundryDevices.clear()
+        loadLaundryRoom()
+    }
+
+    fun selectWashFloor(floorId: Long) {
+        if (selectedWashFloorId == floorId) return
+        selectedWashFloorId = floorId
+        loadLaundryRoom()
+    }
+
+    /**
+     * 点了洗衣房里的一台设备。清单里没有 SN——先用清单数据立刻弹出面板，
+     * 后台补查设备信息（SN / 预扣等），回来后原地替换；没绑定的设备再补查一次订单，
+     * 面板上才有「已用 / 剩余」可显示。
+     */
+    fun openLaundryDevice(item: LaundryDevice) {
+        val mac = item.macAddress.orEmpty()
+        if (mac.isBlank()) {
+            toastMessage = "这台设备缺少 MAC，无法打开"
+            return
+        }
+        laundryStageByMac[macKey(mac)] = item
+        laundryProbe = null
+        selectedDevice = item.toDeviceInfo()
+        showDeviceDetail = true
+        val requestProject = NetworkModule.currentProjectId()
+        sessionScope().launch {
+            try {
+                val resp = DeviceInfoCache.load(mac, force = true)
+                if (NetworkModule.currentProjectId() != requestProject) return@launch
+                val info = resp.data
+                if (info != null) {
+                    // 清单里的楼栋楼层是这次请求刚带的，设备信息缺这两项时以它为准
+                    val merged = info.copy(
+                        areaId = info.areaId ?: item.areaId.takeIf { it > 0 },
+                        buildingId = info.buildingId ?: item.buildingId.takeIf { it > 0 },
+                        buildingName = info.buildingName ?: item.buildingName,
+                        floorId = info.floorId ?: item.floorId.takeIf { it > 0 },
+                        floorName = info.floorName ?: item.floorName
+                    )
+                    if (showDeviceDetail && selectedDevice?.let { sameMachine(it.macAddress, mac) } == true) {
+                        selectedDevice = merged
+                    }
+                    refreshDeviceStatus(merged.snCode)
+                    if (merged.isWasher && boundWasherForMac(merged.macAddress) == null) {
+                        probeLaundryWasher(merged)
+                    }
+                } else {
+                    checkKick(resp.displayMessage)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                checkKickEx(e)
+            }
+        }
+    }
+
+    /** 给没绑定的洗衣设备查一次「本机视角 + 设备视角」，面板上就能显示已用 / 剩余 */
+    private suspend fun probeLaundryWasher(device: DeviceInfo) {
+        if (device.snCode.isBlank()) return
+        val status = WasherController.status(device)
+        val lastOrder = WasherController.lastOrder(device)?.let { fillOrderModeFromPrice(it, device) }
+        val view = BoundWasherState.from(
+            status = status,
+            lastOrder = lastOrder,
+            nowMs = NetworkModule.serverNowMs(),
+            failed = false,
+            myAccountId = NetworkModule.authFields()["accountId"],
+            deviceStage = laundryStageByMac[macKey(device.macAddress)]
+        )
+        if (selectedDevice?.let { sameMachine(it.macAddress, device.macAddress) } == true) {
+            laundryProbe = LaundryProbe(device, view, System.currentTimeMillis())
+        }
+    }
+
+    /**
+     * 设备面板上该显示的洗衣机状态：绑定了的用绑定槽位（一直在轮询）；
+     * 没绑定的用打开时补查的快照；都没有就只剩机器清单给的状态。
+     * 返回 (状态, 本机刷新时刻)，时刻给界面做秒级续走。
+     */
+    fun washerViewFor(device: DeviceInfo): Pair<BoundWasherView, Long>? {
+        val boundDevice = device.snCode
+            .takeIf { it.isNotBlank() }
+            ?.let { sn -> boundWashers.firstOrNull { it.snCode == sn } }
+            ?: boundWasherForMac(device.macAddress)
+        if (boundDevice != null) {
+            return boundWasherViews[boundDevice.snCode]
+                ?.let { it to (boundWasherUpdatedAtMs[boundDevice.snCode] ?: 0L) }
+        }
+        val key = macKey(device.macAddress)
+        laundryProbe?.takeIf { macKey(it.device.macAddress) == key }?.let { return it.view to it.updatedAtMs }
+        val stage = laundryStageByMac[key] ?: return null
+        return BoundWasherState.from(
+            status = null,
+            lastOrder = null,
+            nowMs = NetworkModule.serverNowMs(),
+            deviceStage = stage
+        ) to laundryUpdatedAtMs
+    }
+
+    /** 退出登录 / 切项目：洗衣房是项目内的数据，整体清掉 */
+    private fun clearLaundryRoom() {
+        laundryLoadSeq++
+        laundryJob?.cancel()
+        laundryJob = null
+        washBuildings.clear()
+        washFloors.clear()
+        selectedWashBuildingId = null
+        selectedWashFloorId = null
+        laundryDevices.clear()
+        laundryStageByMac.clear()
+        laundryFloorCache.clear()
+        laundryLoading = false
+        laundryUnavailable = false
+        laundryRejectedAtMs = 0L
+        laundryLoadFailed = false
+        laundryUpdatedAtMs = 0L
+        laundryProbe = null
+        locationProbed.clear()
     }
 
     // ── 我的热水器：检测 / 恢复 / 刷新 ──
@@ -1066,6 +1514,7 @@ class MainViewModel : ViewModel() {
         activeWasherSession = null
         washerStatus = null
         washerStageText = ""
+        washerStageName = ""
         washerRemainingSec = 0
         washerRemainingBaseSec = 0
         washerRemainingUpdatedAtMs = 0L
@@ -1076,6 +1525,7 @@ class MainViewModel : ViewModel() {
         boundWasherRefreshing = false
         boundWasherUpdatedAtMs.clear()
         stopBoundWasherPoll()
+        clearLaundryRoom()
         boundHeater = null
         boundHeaterView = null
         boundHeaterRefreshing = false
@@ -1734,13 +2184,15 @@ class MainViewModel : ViewModel() {
     private fun startWasherPoll(snCode: String) {
         washerPollJob?.cancel()
         washerPollJob = sessionScope().launch {
+            var round = 0
             while (activeWasherSession != null) {
                 delay(3_000)
                 // 挤号后凭据被清、会话却被刻意保留（preserveActiveRecovery）：
                 // 这时发请求拿不到真实状态，不能据此结束会话。
                 // 用户重新登录后同一循环会恢复正常检查。
                 if (!PrefsHelper.isLoggedIn) continue
-                val snapshot = WasherController.status(activeWasherSession?.device ?: break) ?: continue
+                val sessionDevice = activeWasherSession?.device ?: break
+                val snapshot = WasherController.status(sessionDevice) ?: continue
                 // 只有「本人名下 + 确实在跑」才继续沿用会话，判断与
                 // refreshProjectRunningOrders 保持一致。
                 //
@@ -1752,7 +2204,22 @@ class MainViewModel : ViewModel() {
                     AppLogger.w("洗衣机订单归属已变化，清理本机会话：${activeWasherSession?.device?.snCode}")
                 }
                 if (snapshot.isOwner && snapshot.looksActive) applyWasherStatus(snapshot)
-                else finishWasherState()
+                else {
+                    finishWasherState()
+                    break
+                }
+                // 机器自己的阶段每 3 轮（9 秒）补一次：进度带上点亮的「洗涤 / 漂洗 / 脱水」靠它。
+                // 阶段只是锦上添花，拿不到不影响会话，异常一律吞掉（取消除外）
+                if (round++ % 3 == 0 && sessionDevice.floorId != null && sessionDevice.buildingId != null) {
+                    try {
+                        washerStageName = stageFor(sessionDevice)
+                            ?.takeIf { it.isWashing }?.stageText.orEmpty()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AppLogger.w("读取洗衣机机器阶段失败：${e.message}")
+                    }
+                }
             }
         }
     }
@@ -1768,6 +2235,7 @@ class MainViewModel : ViewModel() {
         PrefsHelper.clearAllWasherSessions()
         washerStatus = null
         washerStageText = ""
+        washerStageName = ""
         washerRemainingSec = 0
         washerRemainingBaseSec = 0
         washerRemainingUpdatedAtMs = 0L
@@ -2589,6 +3057,7 @@ class MainViewModel : ViewModel() {
         boundWasherViews.clear()
         boundTrackers.clear()
         boundWashers = emptyList()
+        clearLaundryRoom()
         boundHeater = null
         boundHeaterView = null
         boundHeaterRefreshing = false
@@ -2614,6 +3083,7 @@ class MainViewModel : ViewModel() {
         activeWasherSession = null
         washerStatus = null
         washerStageText = ""
+        washerStageName = ""
         washerRemainingSec = 0
         washerRemainingBaseSec = 0
         washerRemainingUpdatedAtMs = 0L

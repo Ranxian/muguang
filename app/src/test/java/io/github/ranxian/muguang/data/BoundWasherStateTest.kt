@@ -362,14 +362,25 @@ class BoundWasherStateTest {
     }
 
     @Test
-    fun `server time is exact and not flagged`() {
-        val status = WasherStatus(isOwner = false, time = 2460, timeIds = "T2", modeTime = 2700)
-        val view = BoundWasherState.from(
-            status = status, lastOrder = null, sessionStartedAtMs = null,
+    fun `server time is exact for own order and order-based for others`() {
+        // 7 轮纵向实测（2026-12-20）：他人订单的 expireTimes == 下单时间 + 模式时长 − 现在，
+        // 和 consumeDate 估算是同一个数，不是机器进度。自己的单它就是订单的权威倒计时；
+        // 别人的单按估算处理——界面只给「已用」，不把它当精确倒计时。
+        val others = WasherStatus(isOwner = false, time = 2460, timeIds = "T2", modeTime = 2700)
+        val othersView = BoundWasherState.from(
+            status = others, lastOrder = null, sessionStartedAtMs = null,
             nowMs = 9_000_000L, failed = false
         )
-        assertEquals(2460, view.remainingSec)
-        assertFalse(view.remainingIsEstimate)
+        assertEquals(2460, othersView.remainingSec)
+        assertTrue(othersView.remainingIsEstimate)
+        assertFalse(othersView.showsCountdown)
+
+        val ownView = BoundWasherState.from(
+            status = others.copy(isOwner = true), lastOrder = null, sessionStartedAtMs = null,
+            nowMs = 9_000_000L, failed = false
+        )
+        assertFalse(ownView.remainingIsEstimate)
+        assertTrue(ownView.showsCountdown)
     }
 
     @Test
@@ -393,7 +404,14 @@ class BoundWasherStateTest {
             status = status, sessionStartedAtMs = null, nowMs = 9_200_000L, failed = false
         )
         assertEquals(41 * 60, view.remainingSec)
-        assertFalse(view.remainingIsEstimate)
+        // 文案和 time 一样按下单时间起算：自己的单是权威值，别人的单仍标估算
+        assertTrue(view.remainingIsEstimate)
+        val own = BoundWasherState.from(
+            status = status.copy(isOwner = true), sessionStartedAtMs = null,
+            nowMs = 9_200_000L, failed = false
+        )
+        assertEquals(41 * 60, own.remainingSec)
+        assertFalse(own.remainingIsEstimate)
     }
 
     @Test
@@ -441,6 +459,192 @@ class BoundWasherStateTest {
         )
         assertFalse(view.isActive)
         assertEquals(0L, view.orderPlacedAtMs)
+    }
+
+    // ── 机器视角（楼层设备清单）：真实阶段 / 故障 / 等待启动 / 收尾 / 排队 / 已用 ──
+
+    private fun machine(workStatus: String, isUse: Int = 1) = io.github.ranxian.muguang.model.LaundryDevice(
+        deviceId = 7,
+        deviceName = "洗衣--7栋-1层-102",
+        childTypeId = 1,
+        smallTypeId = 2,
+        macAddress = "AA:BB:CC:DD:EE:01",
+        isUse = isUse,
+        workStatusName = workStatus
+    )
+
+    private fun othersOrder(key: String, placedMs: Long, modeTimeSec: Int = 2700) = OrderLastBean(
+        accountId = "someone-else",
+        consumeDate = format(placedMs),
+        liquidOrderNo = key,
+        liquidOrderStatus = 0,
+        modeTime = modeTimeSec,
+        typeName = "标准洗"
+    )
+
+    @Test
+    fun `machine-observed start gives others order a precise countdown and elapsed`() {
+        // 用户实测过的场景：下单后排队 13 分钟才真正上水，机器剩 41 分钟而按下单时间只有 28。
+        // 轮询看到机器从「没在洗」翻到「洗涤中」→ 启动时刻已知 → 剩余按机器进度算。
+        val orderMs = 12_000_000L
+        val startedMs = orderMs + 13 * 60_000L
+        val nowMs = startedMs + 4 * 60_000L
+        // 本机视角的剩余秒按下单时间算：2700 − 17 分钟 = 1680
+        val status = WasherStatus(isOwner = false, modelName = "标准洗", modeTime = 2700, time = 1680, timeIds = "L10")
+        val view = BoundWasherState.from(
+            status = status, lastOrder = othersOrder("L10", orderMs), sessionStartedAtMs = null,
+            nowMs = nowMs, failed = false, myAccountId = "me",
+            startedAtOverrideMs = startedMs, startIsObserved = true, startByStage = true,
+            deviceStage = machine("洗涤中")
+        )
+        assertFalse(view.isOwner)
+        assertEquals("洗涤中", view.stageName)
+        assertEquals(41 * 60, view.remainingSec)
+        assertTrue(view.remainingIsObserved)
+        assertFalse(view.remainingIsEstimate)
+        assertEquals(4 * 60, view.elapsedSec)
+        assertTrue(view.elapsedIsObserved)
+        assertEquals("洗涤中 · 已用 04:00 · 剩余 41:00", BoundWasherState.cardSubline(view, 0L, nowMs))
+    }
+
+    @Test
+    fun `seeing the machine still idle moves the elapsed start past the order time`() {
+        // 下单后第 9 分钟机器还被看到「没在洗」：已用最多 11 分钟，不能从下单起算成 20 分钟
+        val orderMs = 13_000_000L
+        val seenWaitingMs = orderMs + 9 * 60_000L
+        val nowMs = orderMs + 20 * 60_000L
+        val seen = BoundWasherState.from(
+            status = null, lastOrder = othersOrder("L11", orderMs), sessionStartedAtMs = null,
+            nowMs = nowMs, failed = false, myAccountId = "me",
+            deviceStage = machine("漂洗中"), notWashingSinceMs = seenWaitingMs
+        )
+        assertEquals(11 * 60, seen.elapsedSec)
+        assertFalse(seen.elapsedIsObserved)
+        // 别人的单 + 估算剩余：只给「已用」
+        assertEquals("漂洗中 · 已用 11:00", BoundWasherState.cardSubline(seen, 0L, nowMs))
+        assertTrue(BoundWasherState.elapsedIsApproximate(seen))
+
+        // 没看到过等待：只能从下单起算
+        val blind = BoundWasherState.from(
+            status = null, lastOrder = othersOrder("L11", orderMs), sessionStartedAtMs = null,
+            nowMs = nowMs, failed = false, myAccountId = "me", deviceStage = machine("漂洗中")
+        )
+        assertEquals(20 * 60, blind.elapsedSec)
+    }
+
+    @Test
+    fun `fault machine is never shown as idle`() {
+        // 实测：故障机 workStatusName=异常、isUse=1；washer/status 回空闲，
+        // lastOrder 一下午都是「运行中」。只看订单接口会把它显示成空闲 / 他人使用中
+        val placedMs = 14_000_000L
+        val view = BoundWasherState.from(
+            status = WasherStatus(isOwner = true),
+            lastOrder = othersOrder("L12", placedMs),
+            sessionStartedAtMs = null,
+            nowMs = placedMs + 3_600_000L,
+            failed = false,
+            myAccountId = "me",
+            deviceStage = machine("异常")
+        )
+        assertTrue(view.isFault)
+        assertTrue(view.isActive)
+        assertEquals("故障", view.statusLabel)
+        assertEquals(0, view.remainingSec)
+        assertEquals(0, view.elapsedSec)
+        assertEquals("设备故障 · 暂不可用", BoundWasherState.cardSubline(view, 0L, 0L))
+        assertEquals("", BoundWasherState.endHourMinute(view, 0L, 0L, placedMs))
+    }
+
+    @Test
+    fun `idle machine beats a stale running order`() {
+        val placedMs = 15_000_000L
+        val view = BoundWasherState.from(
+            status = null, lastOrder = othersOrder("L13", placedMs), sessionStartedAtMs = null,
+            nowMs = placedMs + 600_000L, failed = false,
+            deviceStage = machine("空闲", isUse = 0)
+        )
+        assertFalse(view.isActive)
+        assertEquals("空闲", view.statusLabel)
+        assertEquals("空闲", BoundWasherState.cardSubline(view, 0L, 0L))
+    }
+
+    @Test
+    fun `fresh order waiting for the start key has no countdown`() {
+        // 实测：刚下单的机器显示「使用中」（还没开洗），要等人放衣服按启动键
+        val placedMs = 16_000_000L
+        val view = BoundWasherState.from(
+            status = null, lastOrder = othersOrder("L14", placedMs), sessionStartedAtMs = null,
+            nowMs = placedMs + 60_000L, failed = false, myAccountId = "me",
+            deviceStage = machine("使用中")
+        )
+        assertTrue(view.isWaitingStart)
+        assertEquals("他人使用中", view.statusLabel)
+        assertEquals(0, view.remainingSec)
+        assertEquals(60, view.elapsedSec)
+        assertEquals("等待启动 · 已下单 01:00", BoundWasherState.cardSubline(view, 0L, placedMs + 60_000L))
+    }
+
+    @Test
+    fun `machine still spinning after the order ended is finishing`() {
+        // 实测：下单后 44.8 分钟机器还在「脱水中」，两个订单接口都已经回空闲
+        val view = BoundWasherState.from(
+            status = WasherStatus(isOwner = true), lastOrder = null, sessionStartedAtMs = null,
+            nowMs = 17_000_000L, failed = false, deviceStage = machine("脱水中")
+        )
+        assertTrue(view.isFinishing)
+        assertTrue(view.isActive)
+        assertEquals("收尾中", view.statusLabel)
+        assertEquals("脱水中 · 即将结束", BoundWasherState.cardSubline(view, 0L, 0L))
+        assertEquals(1f, BoundWasherState.progress(view, 0L, 0L), 0f)
+    }
+
+    @Test
+    fun `machine list alone says busy without inventing an order`() {
+        // 只拿到了清单（两个订单接口都没问）：机器在洗就是有人在洗，不能说成「收尾」
+        val view = BoundWasherState.from(
+            status = null, lastOrder = null, sessionStartedAtMs = null,
+            nowMs = 18_000_000L, failed = false, deviceStage = machine("漂洗中")
+        )
+        assertTrue(view.isActive)
+        assertFalse(view.isFinishing)
+        assertEquals("使用中", view.statusLabel)
+        assertEquals(0, view.elapsedSec)
+        assertEquals("漂洗中", BoundWasherState.cardSubline(view, 0L, 0L))
+    }
+
+    @Test
+    fun `queued order has no elapsed and no countdown`() {
+        // 上一单还没洗完就出了新单：机器此刻洗的不是这一单，按它的下单时间算「已用」是假的
+        val orderMs = 19_000_000L
+        val nowMs = orderMs + 60_000L
+        val prevEndMs = orderMs + 1_740_000L
+        val view = BoundWasherState.from(
+            status = null, lastOrder = othersOrder("L15", orderMs, modeTimeSec = 1800),
+            sessionStartedAtMs = null, nowMs = nowMs, failed = false, myAccountId = "me",
+            startedAtOverrideMs = prevEndMs, startIsObserved = false,
+            deviceStage = machine("洗涤中"), queuedUntilMs = prevEndMs
+        )
+        assertTrue(view.isQueued)
+        assertEquals(prevEndMs, view.queuedUntilMs)
+        assertEquals(0, view.elapsedSec)
+        assertFalse(view.showsCountdown)
+        assertEquals("洗涤中 · 本单排队中", BoundWasherState.cardSubline(view, 0L, nowMs))
+        assertEquals(0f, BoundWasherState.progress(view, 0L, nowMs), 0f)
+    }
+
+    @Test
+    fun `all three sources missing is unknown but machine list alone is enough`() {
+        val unknown = BoundWasherState.from(
+            status = null, lastOrder = null, sessionStartedAtMs = null,
+            nowMs = 20_000_000L, failed = true
+        )
+        assertFalse(unknown.known)
+        val onlyMachine = BoundWasherState.from(
+            status = null, lastOrder = null, sessionStartedAtMs = null,
+            nowMs = 20_000_000L, failed = false, deviceStage = machine("空闲", isUse = 0)
+        )
+        assertTrue(onlyMachine.known)
+        assertEquals("空闲", onlyMachine.statusLabel)
     }
 
     private fun format(ms: Long): String =

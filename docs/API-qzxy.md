@@ -62,11 +62,13 @@
 | 洗衣机模式列表 | GET | `/device/mode/list` | ✅ | 按 `smallTypeId` 获取模式、价格和时长 |
 | 启动洗衣机 | POST | `/order/tcpDevice/downRate/modeOrder` | ✅ | `xfModel` 传模式 `typeId` |
 | 洗衣机状态 | POST | `/order/tcpDevice/washer/status` | ✅ | 获取订单标识和洗涤/漂洗/脱水阶段 |
+| 洗衣房楼栋 / 楼层 | GET | `/device/reservation/wash/area/List/v2` | ✅ | `markId=2` 楼栋、`markId=3` 楼层 |
+| 楼层设备清单 | GET | `/device/reservation/wash/device/List` | ✅ | 每台机器自己的阶段 / 故障 / 排队 |
 
 ### 洗衣机接口（6.5.29 反编译确认）
 
-官方客户端用 `bigTypeId == 6` 进入洗衣机页面。本版只接入洗衣机，
-`bigTypeId == 7` 的烘干机不进入此流程。
+官方客户端用 `bigTypeId == 6` 进入洗衣机页面。洗衣类设备（洗衣机 / 烘干机 / 洗鞋机）
+都走这一组接口，子类靠 `childTypeId` 区分（见下）。
 
 **模式列表**
 
@@ -113,6 +115,67 @@ snCode=...
 
 关键返回字段：`modelName`、`modeTime`、`time`、`timeIds`、
 `liquidOrderStatus`、`liquidOrderStatusDisplay`。阶段文案以服务端为准。
+
+**洗衣类设备的子类**
+
+官方 6.5.29 `DeviceOrderWashAdapter` 用 `childTypeId` 区分 `bigTypeId == 6` 下的三种设备：
+
+| `childTypeId` | 设备 | 实测 `smallTypeId`（某校） |
+|---|---|---|
+| 1 | 洗衣机 | 2「洗衣」 |
+| 2 | 烘干机 | — |
+| 3 | 洗鞋机 | 3「洗鞋」 |
+
+模式列表按 `smallTypeId` 取，洗鞋机和洗衣机各有一张表（实测洗鞋机：标准洗 35 分钟 ¥3、
+单脱水 6 分钟 ¥1）。启动、查状态对三者是同一组接口（都要 `snCode`）。
+设备名不保证带类型词：实测某校全部是 `洗衣--7栋-1层-102` / `洗鞋--7栋-1层-1`
+（没有「机」字、双横线），楼层清单里的 `deviceName` 更只有编号。所以识别以
+`childTypeId` / `smallTypeName` 为准，名字前缀只做兜底。
+
+**洗衣房清单（楼层设备列表）**
+
+官方「附近设备」页的两个接口。不看距离、不看订单归属，给出每台机器**自己的**状态——
+洗衣机在楼层公共区，「附近设备」靠蓝牙根本扫不到；新装的设备服务端一登记就在这里。
+
+```http
+# 楼栋
+GET /device/reservation/wash/area/List/v2?markId=2&areaId=0&buildingId=0&childTypeId=0
+# 该栋的楼层
+GET /device/reservation/wash/area/List/v2?markId=3&areaId=1&buildingId=7&childTypeId=0
+# 某一层的设备（childTypeId=0 为全部子类）
+GET /device/reservation/wash/device/List?markId=3&areaId=1&buildingId=7&floorId=71&childTypeId=0&pageIndex=1&pageSize=50
+```
+
+楼栋 / 楼层条目（`PrepaidAreaInfo`）：`areaId`、`buildingId`、`buildingName`、`floorId`、
+`floorName`、`idleDeviceNum`、`isBooking`、`bookingNumber`。
+`device/info/mac?isNew=1` 也会带回 `areaId` / `buildingId` / `floorId`，已知一台设备就能定位它所在的层。
+
+设备条目（`WashingDeviceBean`）：
+
+| 字段 | 含义 |
+|---|---|
+| `deviceId` | 设备编号（别名 `DevID`） |
+| `deviceName` / `roomName` | 编号（实测洗衣机 `101` / `102`，洗鞋机 `1`） |
+| `childTypeId` / `smallTypeId` | 子类 / 小类，见上表 |
+| `macAddress` | MAC；**清单里没有 `snCode`**，要启动得再走 `device/info/mac` |
+| `isUse` | 0 = 空闲，1 = 有人在用（含故障、收尾） |
+| `workStatusName` | 机器自己的阶段：空闲 / 使用中 / 洗涤中 / 漂洗中 / 脱水中 / 异常 |
+| `rankCount` | 排队 / 预约人数 |
+| `isBookable` / `isBooking` / `maxBookingNum` / `remainBookingNum` | 预约相关 |
+
+**三个接口的时间语义（2026-12-20 七轮纵向实测，每分钟一轮）**
+
+- `washer/status` 对他人订单回 `307 + expireTimes`，而 `expireTimes == consumeDate + modeTime − now`
+  （误差 0–20 秒）：它是**按下单时间起的订单倒计时**，不是机器进度。下单后等人放衣服、
+  按启动键的那段时间照扣，排队单能差十几分钟（用户实测：机器剩 41 分钟，按下单时间只有 28）。
+- `lastOrder/byMac` 的 `consumeDate` 同样是下单时间。
+- 只有楼层清单的 `workStatusName` 是机器自己说的。实测标准洗（40 分钟）：洗涤中 0–22.5 分钟、
+  漂洗中 23–35、脱水中 35 之后；订单按时间结束后机器可能还在「脱水中」（实测 44.8 分钟）；
+  刚下单显示「使用中」（还没开洗）；故障机是 `异常` + `isUse=1`，而两个订单接口
+  一个回空闲、一个一直「运行中」。
+- 所以客户端分三路取数：清单定「机器忙不忙、洗到哪、是否故障」，订单接口定「是谁的单、几点下的」。
+  剩余时间只在亲眼看到机器开洗（两次轮询之间从「没在洗」翻到「洗涤中」）或本机自己的单时
+  才叫「剩余」；别人的单一律给「已用」，不给按下单时间推的倒计时。
 
 ### 多项目切换
 

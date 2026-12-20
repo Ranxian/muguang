@@ -38,6 +38,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.pullrefresh.rememberPullRefreshState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,10 +63,12 @@ import io.github.ranxian.muguang.data.BoundWasherView
 import io.github.ranxian.muguang.model.DeviceInfo
 import io.github.ranxian.muguang.model.NearbyDevice
 import io.github.ranxian.muguang.ui.theme.AppColors
+import io.github.ranxian.muguang.ui.theme.inkOnFill
 import io.github.ranxian.muguang.utils.BackgroundManager
 import io.github.ranxian.muguang.utils.BackgroundState
 import io.github.ranxian.muguang.utils.PrefsHelper
 import io.github.ranxian.muguang.utils.ScanPermission
+import io.github.ranxian.muguang.data.MacFormat
 import io.github.ranxian.muguang.utils.MoneyFormat
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterialApi::class)
@@ -141,6 +144,10 @@ fun MainScreen(phone: String, viewModel: MainViewModel = viewModel()) {
         // 弹窗会退化成只有「知道了」——正好把这个功能的主要场景漏掉
         viewModel.loadUnpaidBills()
         viewModel.loadAvailableProjects()
+        // 洗衣房清单（楼栋 → 我所在楼层）：一次 3 个请求。既决定抽屉里要不要出现「洗衣房」
+        // 页签（学校没开通就不显示），也顺手把这一层设备的真实阶段预热进缓存——
+        // 绑定洗衣机的状态轮询第一轮就能带上「洗涤中 / 故障」
+        viewModel.loadLaundryRoom()
         viewModel.initManagers(context)
         // ⚠️ 不再进入首页就自动扫描：扫描改由「探测雷达」点按显式触发
         // （用户要求 + 平台对无操作 BLE 扫描的限制）。刷新按钮仍保留手动触发。
@@ -289,7 +296,9 @@ fun MainScreen(phone: String, viewModel: MainViewModel = viewModel()) {
                         stageText = viewModel.washerStageText,
                         elapsedSec = viewModel.showerElapsedSec,
                         remainingSec = viewModel.washerRemainingSec,
-                        onMinimizeClick = { viewModel.minimizeShower() }
+                        onMinimizeClick = { viewModel.minimizeShower() },
+                        stageName = viewModel.washerStageName,
+                        panel = viewModel.runningWasherPanel()
                     )
                 } else {
                     ShowerScreen(
@@ -406,8 +415,13 @@ fun MainScreen(phone: String, viewModel: MainViewModel = viewModel()) {
                                 Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("设备 · $deviceStatusLine", fontSize = 11.sp, fontFamily = homeBody, color = cardInkSub)
-                                Text("进行中订单 ${viewModel.activeOrders.size}", fontSize = 11.sp, fontFamily = homeBody, color = cardInkSub)
+                            Text(
+                                "设备 · $deviceStatusLine", fontSize = 11.sp, fontFamily = homeBody, color = cardInkSub)
+                            // 「进行中订单 0」是没有信息量的噪声：只有真有自己的单在跑才占位
+                            val myOrders = viewModel.activeOrders.size
+                            if (myOrders > 0) {
+                                Text("我的订单 $myOrders", fontSize = 11.sp, fontFamily = homeBody, color = cardInkSub)
+                            }
                             }
                         }
                     }
@@ -492,35 +506,56 @@ fun MainScreen(phone: String, viewModel: MainViewModel = viewModel()) {
         }
     }
 
-    if (viewModel.showDeviceDetail) {
-        val isActive = viewModel.selectedDevice?.snCode?.let { viewModel.isDeviceActive(it) } ?: false
-        val selected = viewModel.selectedDevice
-        val selectedBound = selected?.snCode?.let { viewModel.isBoundWasher(it) } ?: false
-        val selectedBoundHeater = selected?.snCode?.let { viewModel.isBoundHeater(it) } ?: false
-        DeviceDetailDialog(
-            selected,
-            isActive,
-            viewModel.isOwner,
-            isBoundWasher = selectedBound,
+    // 设备面板：贴底 sheet，主操作在拇指区、技术信息默认收起（见 DeviceSheetOverlay 的说明）。
+    // 面板开着时底部导航栏会隐藏（MainActivity），面板自己贴到底。
+    DeviceSheetOverlay(
+        visible = viewModel.showDeviceDetail && viewModel.selectedDevice != null,
+        onDismiss = { viewModel.showDeviceDetail = false }
+    ) {
+        val device = viewModel.selectedDevice ?: return@DeviceSheetOverlay
+        // 洗衣设备：绑定槽位（一直在轮询）或打开时补查的快照；都没有就只剩机器清单的状态
+        val washerPanel = if (device.isLaundry) {
+            viewModel.washerViewFor(device)?.let { (view, updatedAt) -> WasherPanelState(view, updatedAt) }
+        } else null
+        val machineStage = if (device.isLaundry) {
+            val key = MacFormat.normalize(device.macAddress) ?: device.macAddress
+            viewModel.laundryStageByMac[key]
+        } else null
+        DeviceSheetBody(
+            device = device,
+            washer = washerPanel,
+            stage = machineStage,
+            genericActive = viewModel.isDeviceActive(device.snCode),
+            genericOwner = viewModel.isOwner,
+            isBoundWasher = viewModel.isBoundWasher(device.snCode) ||
+                viewModel.boundWasherForMac(device.macAddress) != null,
             // 只有「没绑过这台 且 两个名额都满了」才需要提示满员；已绑定的那台要能解绑
-            bindFull = !selectedBound && !viewModel.canBindMoreWashers,
-            isBoundHeater = selectedBoundHeater,
-            washerModeName = selected?.snCode?.let { viewModel.boundWasherViews[it]?.modeName },
-            onDismiss = { viewModel.showDeviceDetail = false },
-            onConfirm = { viewModel.startShower(phone) },
-            onBindWasher = { viewModel.selectedDevice?.let { viewModel.bindWasher(it) } },
-            onUnbindWasher = { viewModel.selectedDevice?.let { viewModel.unbindWasher(it) } },
-            onBindHeater = { viewModel.selectedDevice?.let { viewModel.bindHeater(it) } },
+            bindFull = !viewModel.isBoundWasher(device.snCode) && !viewModel.canBindMoreWashers,
+            isBoundHeater = viewModel.isBoundHeater(device.snCode),
+            myRunningSession = device.snCode.isNotBlank() &&
+                viewModel.activeWasherSession?.device?.snCode == device.snCode,
+            onConfirm = {
+                // 面板先收起：选模式 / 开阀 loading / 运行页都是面板之上的下一层
+                viewModel.showDeviceDetail = false
+                viewModel.startShower(phone)
+            },
+            onBindWasher = { viewModel.bindWasher(device) },
+            onUnbindWasher = { viewModel.unbindWasher(device) },
+            onBindHeater = { viewModel.bindHeater(device) },
             onUnbindHeater = { viewModel.unbindHeater() }
         )
     }
 
+    // 选模式：和设备面板同一个贴底 sheet（见 WasherModeSheet 的说明）
     viewModel.washerModePickerDevice?.let { device ->
-        WasherModeDialog(
+        WasherModeSheet(
+            visible = true,
             device = device,
             modes = viewModel.washerModes,
             loading = viewModel.isLoadingWasherModes || viewModel.isStartingShower,
-            busyText = if (viewModel.isStartingShower) "正在启动洗衣机…" else "正在读取可用模式…",
+            busyText = if (viewModel.isStartingShower) {
+                "正在启动${device.laundryTypeName}…"
+            } else "正在读取可用模式…",
             onStart = { mode -> viewModel.startWasherMode(mode) },
             onDismiss = { viewModel.dismissWasherModes() }
         )
@@ -1083,7 +1118,6 @@ private fun P1HomeDrawer(
                 // 多台时的逐台行：热水器在前、洗衣机在后，同一套列表语法。
                 // 洗衣机状态小字复用首页卡片同一分档，两个入口说法一致
                 if (deviceCount > 1) {
-                    val drawerNowMs = System.currentTimeMillis()
                     if (heaterDevice != null) {
                         Row(
                             Modifier
@@ -1125,52 +1159,19 @@ private fun P1HomeDrawer(
                             Text("›", fontSize = 15.sp, color = sheetChevron)
                         }
                     }
-                    washerBoundList.forEach { device ->
-                        val view = viewModel.boundWasherViews[device.snCode]
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clickable {
-                                    viewModel.selectedDevice = device
-                                    viewModel.showDeviceDetail = true
-                                }
-                                .padding(start = 30.dp, top = 6.dp, end = 22.dp, bottom = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            WashingMachineLoader(
-                                running = view?.isActive == true,
-                                size = 26.dp,
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    device.displayName,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFamily = homeBody,
-                                    color = sheetInk,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    view?.let {
-                                        BoundWasherState.cardSubline(
-                                            it,
-                                            viewModel.boundWasherUpdatedAtMs[device.snCode] ?: 0L,
-                                            drawerNowMs
-                                        )
-                                    } ?: "读取中…",
-                                    fontSize = 11.sp,
-                                    fontFamily = homeBody,
-                                    color = sheetInkSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Text("›", fontSize = 15.sp, color = sheetChevron)
+                    DrawerWasherRows(
+                        devices = washerBoundList,
+                        viewFor = { viewModel.boundWasherViews[it] },
+                        updatedFor = { viewModel.boundWasherUpdatedAtMs[it] ?: 0L },
+                        homeBody = homeBody,
+                        ink = sheetInk,
+                        inkSecondary = sheetInkSecondary,
+                        chevron = sheetChevron,
+                        onOpen = {
+                            viewModel.selectedDevice = it
+                            viewModel.showDeviceDetail = true
                         }
-                    }
+                    )
                 }
                 Spacer(Modifier.height(4.dp))
                 Box(
@@ -1180,6 +1181,33 @@ private fun P1HomeDrawer(
                         .height(1.dp)
                         .background(if (darkSheet) Color(0x1FFFFFFF) else Color(0x14000000))
                 )
+                // ── 设备来源切换：「附近设备」（蓝牙扫描）/「洗衣房」（服务端楼层清单） ──
+                // 学校没开通洗衣房接口时整段不出现；debug 预览不联网，同样不出现
+                val showLaundry = !viewModel.previewFreezeBoundRefresh &&
+                    (viewModel.laundryDevices.isNotEmpty() || !viewModel.laundryUnavailable)
+                var listTab by rememberSaveable { mutableStateOf(0) }
+                if (showLaundry) {
+                    ListSegment(
+                        labels = listOf("附近设备", "洗衣房"),
+                        selected = listTab.coerceAtMost(1),
+                        onSelect = { listTab = it },
+                        inkSecondary = sheetInkSecondary,
+                        homeBody = homeBody
+                    )
+                }
+                if (showLaundry && listTab == 1) {
+                    LaundryRoomSection(
+                        viewModel = viewModel,
+                        // 抽屉收着的时候不刷新、不走秒（页签选中状态保留，拉开即恢复）
+                        active = isOpen,
+                        homeBody = homeBody,
+                        ink = sheetInk,
+                        inkSecondary = sheetInkSecondary,
+                        icon = sheetIcon,
+                        chevron = sheetChevron,
+                        onOpenDevice = { viewModel.openLaundryDevice(it) }
+                    )
+                } else {
                 if (!hasScanPerm) {
                     Row(
                         Modifier
@@ -1253,11 +1281,141 @@ private fun P1HomeDrawer(
                         }
                     }
                 }
+                }
                 // 底部呼吸位：84dp 的胶囊让位由外层裁切窗口处理，
                 // 这里留一点就够，留多了会在可滚动后变成一屏空白
                 Spacer(Modifier.height(20.dp))
             }
         }
+        }
+    }
+}
+
+/**
+ * 「附近设备 / 洗衣房」分段控件：等宽两段，选中段强调色实底。
+ * 外层 48dp 触控下限，段本体 36dp 高。
+ */
+@Composable
+private fun ListSegment(
+    labels: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    inkSecondary: Color,
+    homeBody: FontFamily
+) {
+    val palette = Design.palette
+    Row(
+        Modifier
+            .padding(horizontal = 22.dp, vertical = 2.dp)
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.surfaceTonal)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        labels.forEachIndexed { index, label ->
+            val active = index == selected
+            Box(
+                Modifier
+                    .weight(1f)
+                    .height(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (active) palette.accent else Color.Transparent)
+                    .clickable { onSelect(index) },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    label,
+                    fontSize = 12.sp,
+                    fontFamily = homeBody,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (active) inkOnFill(palette.accent, palette.accentInk) else inkSecondary
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 抽屉「我的设备」里绑定的洗衣机逐台行。图标 / 状态小字 / 进度条和首页卡片
+ * （[P1BoundDevicesCard]）是同一套：洗鞋机画运动鞋、其余画滚筒（在洗才转），
+ * 小字走 [BoundWasherState.cardSubline]，在洗时下面带一条已用进度——
+ * 两个入口对同一台设备说法一致。
+ *
+ * 秒级时钟放在这一小段里：只有这段每秒重组，抽屉其余部分不动；
+ * 全部空闲时不走秒。
+ */
+@Composable
+private fun DrawerWasherRows(
+    devices: List<DeviceInfo>,
+    viewFor: (String) -> BoundWasherView?,
+    updatedFor: (String) -> Long,
+    homeBody: FontFamily,
+    ink: Color,
+    inkSecondary: Color,
+    chevron: Color,
+    onOpen: (DeviceInfo) -> Unit
+) {
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(devices.any { viewFor(it.snCode)?.isActive == true }) {
+        if (devices.none { viewFor(it.snCode)?.isActive == true }) return@LaunchedEffect
+        while (true) {
+            delay(1_000)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    devices.forEach { device ->
+        val view = viewFor(device.snCode)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clickable { onOpen(device) }
+                .padding(start = 30.dp, top = 6.dp, end = 22.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (device.isShoeWasher) {
+                Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
+                    DeviceGlyph(device.typeEmoji, emojiSize = 15.sp, iconSize = 22.dp, tint = inkSecondary)
+                }
+            } else {
+                WashingMachineLoader(
+                    running = view?.isActive == true,
+                    size = 26.dp,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    device.displayName,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = homeBody,
+                    color = ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    view?.let { BoundWasherState.cardSubline(it, updatedFor(device.snCode), nowMs) }
+                        ?: "读取中…",
+                    fontSize = 11.sp,
+                    fontFamily = homeBody,
+                    // 故障用固定的浅红：明暗两套抽屉上都读得出来（与首页卡片同一个值）
+                    color = if (view?.isFault == true) Color(0xFFFF8A80) else inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val v = view
+                if (v != null && v.isActive) {
+                    val fraction = BoundWasherState.progress(v, updatedFor(device.snCode), nowMs)
+                    if (fraction > 0.01f) {
+                        ProgressTrack(fraction = fraction, modifier = Modifier.padding(top = 5.dp))
+                    }
+                }
+            }
+            Text("›", fontSize = 15.sp, color = chevron)
         }
     }
 }
@@ -1385,8 +1543,15 @@ private fun P1BoundDevicesCard(
                         .padding(vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // 正在洗的那台才转：动画本身就是「在跑」的信号，不用再加色点
-                    WashingMachineLoader(running = view?.isActive == true, size = 28.dp)
+                    // 正在洗的那台才转：动画本身就是「在跑」的信号，不用再加色点。
+                    // 洗鞋机不画滚筒——用运动鞋图标，和洗衣机区分开
+                    if (device.isShoeWasher) {
+                        Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                            DeviceGlyph(device.typeEmoji, emojiSize = 16.sp, iconSize = 24.dp, tint = cardInk)
+                        }
+                    } else {
+                        WashingMachineLoader(running = view?.isActive == true, size = 28.dp)
+                    }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
@@ -1404,10 +1569,19 @@ private fun P1BoundDevicesCard(
                             } ?: "读取中…",
                             fontSize = 11.sp,
                             fontFamily = homeBody,
-                            color = cardInkSub,
+                            // 故障用固定的浅红：两种玻璃卡面（白霜 / 暗玻璃）上都读得出来
+                            color = if (view?.isFault == true) Color(0xFFFF8A80) else cardInkSub,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        // 进度条：已用 / 模式总时长。在洗的时候才画，空闲行高度不变
+                        val v = view
+                        if (v != null && v.isActive) {
+                            val fraction = BoundWasherState.progress(v, updatedFor(device.snCode), nowMs)
+                            if (fraction > 0.01f) {
+                                ProgressTrack(fraction = fraction, modifier = Modifier.padding(top = 5.dp))
+                            }
+                        }
                     }
                     Text("›", fontSize = 16.sp, color = if (frostDark) Color(0x80F5F5F7) else Color(0x661D1D1F))
                 }

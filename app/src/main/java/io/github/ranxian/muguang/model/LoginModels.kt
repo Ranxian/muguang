@@ -123,6 +123,7 @@ data class BillDTO(
     val isDrinkingWater: Boolean get() =
         description.contains("饮水") || description.contains("直饮") || description.contains("冷水")
 
+    /** 是否洗衣类账单（洗衣机 / 洗烘机 / 洗鞋机 / 烘干机） */
     val isWasher: Boolean get() {
         val prefix = description.substringBefore(":", description).trim()
         val body = description.substringAfter(":", "").trim()
@@ -133,28 +134,41 @@ data class BillDTO(
         )
         if (waterDeviceWords.any { prefix.contains(it) }) return false
 
-        if (prefix.contains("洗衣") || prefix.contains("洗烘")) return true
+        // 实测某校洗鞋机的账单前缀 / 设备名是「洗鞋」（`洗鞋--7栋-1层-1`），
+        // 只认「洗衣 / 洗烘」会把它记成「卫生间热水器」
+        val laundryWords = listOf("洗衣", "洗烘", "洗鞋", "烘干", "干衣")
+        if (laundryWords.any { prefix.contains(it) }) return true
 
         val name = body.ifEmpty { description }
-        return name.startsWith("洗衣机") ||
-            name.startsWith("洗烘") ||
+        return laundryWords.any { name.startsWith(it) } ||
             (name.contains("洗衣房") && name.contains("号机"))
     }
+
+    /** 账单里的设备名（`洗鞋--7栋-1层-1` → 洗鞋机；其余洗衣类 → 洗衣机） */
+    private val laundryKind: String
+        get() {
+            val text = description
+            return when {
+                text.contains("洗鞋") -> "洗鞋机"
+                text.contains("烘干") || text.contains("干衣") -> "烘干机"
+                else -> "洗衣机"
+            }
+        }
 
     val deviceTypeLabel: String get() {
         val name = description.substringAfter(":")
         return when {
             isDrinkingWater -> "饮水机"
-            isWasher -> "洗衣机"
+            isWasher -> laundryKind
             name.startsWith("洗手台") || description.contains("洗手台", ignoreCase = true) -> "洗手台热水器"
             else -> "卫生间热水器"
         }
     }
 
-    /** 设备类型 emoji：饮水机 🚰 / 洗手台 🪥 / 热水器 🚿 */
+    /** 设备类型 emoji：饮水机 🚰 / 洗手台 🪥 / 洗鞋机 👟 / 洗衣机 🧺 / 热水器 🚿 */
     val deviceEmoji: String get() = when {
         isDrinkingWater -> "🚰"
-        isWasher -> "🧺"
+        isWasher -> if (laundryKind == "洗鞋机") "👟" else "🧺"
         description.contains("洗手台", ignoreCase = true) -> "🪥"
         else -> "🚿"
     }

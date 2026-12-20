@@ -30,6 +30,9 @@ fun deviceIconRes(emoji: String?): Int? = when (emoji) {
     "🚿" -> R.drawable.ic_device_shower
     "🪥" -> R.drawable.ic_device_sink
     "🧺" -> R.drawable.ic_device_washer
+    // 洗鞋机：数据层标识是 👟（DeviceInfo.isShoeWasher），没有别的图标可回退——
+    // 必须在这一表里，否则会被当成「没图标的 emoji」原样画出来
+    "👟" -> R.drawable.ic_device_shoe
     else -> null
 }
 

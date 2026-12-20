@@ -21,8 +21,11 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.ranxian.muguang.model.ActiveOrder
 import io.github.ranxian.muguang.model.DeviceInfo
+import io.github.ranxian.muguang.model.LaundryDevice
 import io.github.ranxian.muguang.model.NearbyDevice
+import io.github.ranxian.muguang.model.WashArea
 import io.github.ranxian.muguang.model.WasherMode
+import io.github.ranxian.muguang.model.toDeviceInfo
 import io.github.ranxian.muguang.ui.MainScreen
 import io.github.ranxian.muguang.ui.MainViewModel
 import io.github.ranxian.muguang.ui.ShowerScreen
@@ -117,6 +120,16 @@ io.github.ranxian.muguang.ui.theme.CircularRevealThemeHost(
                         "home" -> MainTabsPreview(startTab = 0)
                         "wallet" -> MainTabsPreview(startTab = 1)
                         "user" -> MainTabsPreview(startTab = 2)
+                        // --es screen modes [--ez shoe true]：选模式 sheet（洗衣机的五档 / 洗鞋机的两档）
+                        "modes" -> io.github.ranxian.muguang.ui.WasherModeSheet(
+                            visible = true,
+                            device = if (intent.getBooleanExtra("shoe", false)) demoShoeWasher() else demoWasher(),
+                            modes = if (intent.getBooleanExtra("shoe", false)) demoShoeModes() else demoModes(),
+                            loading = false,
+                            busyText = "",
+                            onStart = {},
+                            onDismiss = {}
+                        )
                         else -> ShowerScreen(
                             emoji = "🚿",
                             statusText = "正在沐浴中",
@@ -167,11 +180,14 @@ io.github.ranxian.muguang.ui.theme.CircularRevealThemeHost(
                     )
                 }
             }
-            io.github.ranxian.muguang.ui.FloatingPillNavBar(
-                currentTab = tab,
-                onTabSelected = { tab = it },
-                modifier = Modifier.align(Alignment.BottomCenter)
-            )
+            // 与 MainActivity 一致：贴底 sheet（设备面板 / 选模式）打开时胶囊让位
+            if (!vm.showDeviceDetail && vm.washerModePickerDevice == null) {
+                io.github.ranxian.muguang.ui.FloatingPillNavBar(
+                    currentTab = tab,
+                    onTabSelected = { tab = it },
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                )
+            }
         }
     }
 
@@ -224,6 +240,7 @@ io.github.ranxian.muguang.ui.theme.CircularRevealThemeHost(
             macAddress = "AA:BB:CC:DD:EE:02",
         )
         val now = System.currentTimeMillis()
+        // 本机自己的单：机器阶段 + 已用 + 剩余（剩余是服务端权威值，不标「约」）
         val activeView = BoundWasherView(
             statusLabel = "使用中",
             stageText = "脱水",
@@ -232,17 +249,25 @@ io.github.ranxian.muguang.ui.theme.CircularRevealThemeHost(
             isOwner = true,
             known = true,
             modeName = "标准洗",
+            stageName = "脱水中",
+            elapsedSec = 23 * 60 + 18,
+            totalSec = 45 * 60,
+            elapsedIsObserved = true
         )
+        // 别人的单：剩余只有按下单时间推的估算 → 卡片只给「已用」，不给倒计时
         val othersView = BoundWasherView(
             statusLabel = "他人使用中",
             stageText = "洗涤",
-            remainingSec = 18 * 60,
+            remainingSec = 12 * 60 + 46,
             isActive = true,
             isOwner = false,
             known = true,
             remainingIsEstimate = true,
-            orderPlacedAtMs = now - 6 * 60_000L,
-            modeName = "快洗",
+            orderPlacedAtMs = now - 27 * 60_000L - 14_000L,
+            modeName = "标准洗",
+            stageName = "漂洗中",
+            elapsedSec = 27 * 60 + 14,
+            totalSec = 40 * 60
         )
         // 0 → 空（卡片整张不渲染）；1 → 只有在跑那台；2 → 双机
         when (washers) {
@@ -273,7 +298,95 @@ io.github.ranxian.muguang.ui.theme.CircularRevealThemeHost(
                     demoWasher().copy(deviceName = "洗衣机-3层-320", macAddress = "AA:BB:CC:DD:EE:05", snCode = "SN20241024000005")),
             )
         )
+
+        // --ez laundry true：灌一份洗衣房清单（楼栋 / 楼层 / 设备，含洗鞋机与故障机）。
+        // 抽屉拉开后点「洗衣房」页签即可看；刷新被 previewFreezeBoundRefresh 冻结，假数据不会被冲掉
+        val laundry = demoLaundryDevices()
+        if (intent.getBooleanExtra("laundry", false)) {
+            vm.previewSetLaundryRoom(
+                buildings = listOf(
+                    WashArea(id = 2, areaId = 1, buildingId = 7, buildingName = "7栋"),
+                    WashArea(id = 3, areaId = 1, buildingId = 8, buildingName = "8栋"),
+                ),
+                floors = mapOf(
+                    7L to listOf(
+                        WashArea(id = 12, areaId = 1, buildingId = 7, floorId = 71, floorName = "1层", idleDeviceNum = 2),
+                        WashArea(id = 13, areaId = 1, buildingId = 7, floorId = 72, floorName = "2层", idleDeviceNum = 4),
+                    )
+                ),
+                buildingId = 7L,
+                floorId = 71L,
+                devices = laundry
+            )
+        }
+
+        // --es sheet washer|shoe|fault|busy|heater：直接拉开设备面板
+        //   washer = 绑定的那台（自己的单，时间块）；shoe / fault / busy = 洗衣房清单里的设备（只有机器视角）
+        intent.getStringExtra("sheet")?.let { which ->
+            when (which) {
+                "washer" -> vm.selectedDevice = washerA
+                "heater" -> vm.selectedDevice = demoHeater()
+                "shoe", "fault", "busy" -> {
+                    val item = when (which) {
+                        "shoe" -> laundry.first { it.childTypeId == 3 }
+                        "fault" -> laundry.first { it.isFault }
+                        else -> laundry.first { it.isWashing }
+                    }
+                    vm.laundryStageByMac[macKey(item.macAddress)] = item
+                    vm.selectedDevice = item.toDeviceInfo()
+                }
+            }
+            vm.showDeviceDetail = true
+        }
     }
+
+    private fun macKey(mac: String?): String =
+        io.github.ranxian.muguang.data.MacFormat.normalize(mac ?: "") ?: mac.orEmpty()
+
+    /** 2026-12-20 某校实测形态：洗衣机编号 101/102/103、洗鞋机编号 1，另有一台故障机 */
+    private fun demoLaundryDevices(): List<LaundryDevice> {
+        fun machine(id: Long, name: String, childType: Int, smallType: Int, use: Int, stage: String, mac: String) =
+            LaundryDevice(
+                deviceId = id, deviceName = name, roomName = name, childTypeId = childType,
+                smallTypeId = smallType, isUse = use, workStatusName = stage, macAddress = mac,
+                areaId = 1, buildingId = 7, buildingName = "7栋", floorId = 71, floorName = "1层"
+            )
+        return listOf(
+            machine(193, "101", 1, 2, 0, "空闲", "AA:BB:CC:DD:EE:21"),
+            machine(194, "102", 1, 2, 1, "漂洗中", "AA:BB:CC:DD:EE:22"),
+            machine(195, "103", 1, 2, 1, "异常", "AA:BB:CC:DD:EE:23"),
+            machine(196, "1", 3, 3, 0, "空闲", "AA:BB:CC:DD:EE:24"),
+        )
+    }
+
+    private fun demoModes(): List<WasherMode> = listOf(
+        WasherMode(typeId = 33, typeName = "标准洗", money = 3000, times = 40 * 60),
+        WasherMode(typeId = 34, typeName = "快速洗", money = 2000, times = 15 * 60),
+        WasherMode(typeId = 35, typeName = "单脱水", money = 1000, times = 8 * 60),
+        WasherMode(typeId = 36, typeName = "大件洗", money = 4000, times = 50 * 60),
+        WasherMode(typeId = 24, typeName = "桶自洁", money = 10000, times = 2 * 60),
+    )
+
+    private fun demoShoeModes(): List<WasherMode> = listOf(
+        WasherMode(typeId = 33, typeName = "标准洗", money = 3000, times = 35 * 60),
+        WasherMode(typeId = 35, typeName = "单脱水", money = 1000, times = 6 * 60),
+    )
+
+    private fun demoShoeWasher() = DeviceInfo(
+        deviceId = 196,
+        deviceName = "洗鞋--7栋-1层-1",
+        snCode = "SN20241024000011",
+        macAddress = "AA:BB:CC:DD:EE:24",
+        withholdMoney = 3.0,
+        onlineStatusId = 1,
+        bigTypeId = 6,
+        bigTypeName = "洗烘设备",
+        childTypeId = 3,
+        smallTypeId = 3,
+        smallTypeName = "洗鞋",
+        buildingName = "7栋",
+        floorName = "1层"
+    )
 
     private fun demoWasher() = DeviceInfo(
         deviceId = 1,

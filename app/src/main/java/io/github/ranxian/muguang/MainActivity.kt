@@ -240,8 +240,12 @@ class MainActivity : ComponentActivity() {
                                         onSettingsVisibilityChanged = { userSettingsVisible = it })
                                 }
                             }
-                            // 悬浮胶囊导航栏
-                            if (!mainViewModel.isShowering && !userSettingsVisible) {
+                            // 悬浮胶囊导航栏：设备面板 / 选模式（都是贴底 sheet）打开时让位，
+                            // sheet 自己贴到底——不然它会隔着遮罩在 sheet 底下透出来
+                            if (!mainViewModel.isShowering && !userSettingsVisible &&
+                                !mainViewModel.showDeviceDetail &&
+                                mainViewModel.washerModePickerDevice == null
+                            ) {
                                 FloatingPillNavBar(
                                     currentTab = currentTab,
                                     onTabSelected = { currentTab = it },

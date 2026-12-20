@@ -10,6 +10,7 @@ import retrofit2.http.FormUrlEncoded
 import retrofit2.http.GET
 import retrofit2.http.POST
 import retrofit2.http.Query
+import retrofit2.http.QueryMap
 
 interface QzxyService {
 
@@ -302,6 +303,14 @@ interface QzxyService {
         @Query("macAddress") macAddress: String,
         @Query("isHaier") isHaier: Int = 0
     ): Call<ResponseBody>
+
+    /** 洗衣房楼栋 / 楼层清单。参数见 [WasherApiContract.WASH_AREA_LIST]，认证字段由拦截器补 */
+    @GET(WasherApiContract.WASH_AREA_LIST)
+    fun getWashAreas(@QueryMap params: Map<String, String>): Call<ResponseBody>
+
+    /** 某一层洗衣类设备清单。参数见 [WasherApiContract.LAUNDRY_DEVICE_LIST] */
+    @GET(WasherApiContract.LAUNDRY_DEVICE_LIST)
+    fun getLaundryDevices(@QueryMap params: Map<String, String>): Call<ResponseBody>
 
     // ── 短信验证码 ──
     // secret 由 SignUtils.smsSecret(telephone) 按手机号动态计算，不再硬编码

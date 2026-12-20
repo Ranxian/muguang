@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.shape.CutCornerShape
 import io.github.ranxian.muguang.ui.design.Design
 import io.github.ranxian.muguang.ui.theme.AppColors
+import io.github.ranxian.muguang.ui.theme.inkOnFill
 
 /**
  * 悬浮胶囊底栏：单一高亮滑块跟随选中项，弹簧阻尼产生轻微"果冻"回弹。
@@ -182,13 +183,14 @@ private fun NavBarTabItem(
     isDark: Boolean,
     onClick: () -> Unit
 ) {
-    // 选中项的文字/图标压在滑块上，取色得看**滑块本身的明暗**——
-    // 滑块现在是强调色，可能来自自定义背景提取，什么颜色都有可能，
-    // 写死深蓝/白都可能糊成一片。按亮度挑黑或白。
-    // 滑块强调色可能来自自定义背景提取，什么颜色都有可能：
-    // 亮底压 ink，暗底压 accentInk，两边都由风格包保证对比度。
+    // 选中项的文字/图标压在滑块上。滑块是强调色，还可能被自定义背景提取的主题色覆盖，
+    // 什么颜色都有可能，按 WCAG 实测挑墨色：令牌配对的 accentInk 够 4.5:1 就用它，
+    // 不够退到黑 / 白里更强的一侧。
+    //
+    // ⚠️ 别再按亮度挑 `palette.ink`：深色风格包里 ink 是**浅色**（极简深色 = 近白），
+    // 滑块也是浅色 → 白字压白底，选中项整颗看不见（1.1.5 深色模式实拍）。
     val palette = Design.palette
-    val activeColor = if (AppColors.Accent.luminance() > 0.5f) palette.ink else palette.accentInk
+    val activeColor = inkOnFill(AppColors.Accent, palette.accentInk)
     val inactiveColor = palette.inkSubtle
     val contentColor by animateColorAsState(
         targetValue = if (isSelected) activeColor else inactiveColor,

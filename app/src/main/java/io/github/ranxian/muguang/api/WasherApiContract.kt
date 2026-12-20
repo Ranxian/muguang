@@ -14,4 +14,20 @@ object WasherApiContract {
      * 拿不到别人的订单。
      */
     const val LAST_ORDER_BY_MAC = "/order/query/lastOrder/byMac"
+
+    /**
+     * 洗衣房的楼栋 / 楼层清单（官方 `gj.b.n()`，GET）。
+     *
+     * `markId=2` 回楼栋，`markId=3` + `areaId` + `buildingId` 回该楼栋的楼层——
+     * 同一个接口两种粒度（`WashingOrderV3Activity.F1`）。
+     */
+    const val WASH_AREA_LIST = "/device/reservation/wash/area/List/v2"
+
+    /**
+     * 某一层洗衣类设备的清单（官方 `gj.b.o()`，GET）：类型 / 是否在用 / 真实阶段 / 排队人数。
+     *
+     * 官方「附近设备」页按它出列表（`WashingOrderV3Activity.G1`），参数
+     * `markId=3` + `areaId` + `buildingId` + `floorId` + `childTypeId`（0 = 全部类型）+ 分页。
+     */
+    const val LAUNDRY_DEVICE_LIST = "/device/reservation/wash/device/List"
 }

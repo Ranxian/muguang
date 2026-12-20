@@ -2,11 +2,16 @@ package io.github.ranxian.muguang.data
 
 import io.github.ranxian.muguang.api.NetworkModule
 import io.github.ranxian.muguang.api.getLastOrderByMacSafe
+import io.github.ranxian.muguang.api.getLaundryDevicesSafe
+import io.github.ranxian.muguang.api.getWashAreasSafe
 import io.github.ranxian.muguang.api.getWasherModesSafe
 import io.github.ranxian.muguang.api.queryWasherStatusSafe
 import io.github.ranxian.muguang.api.startWasherSafe
+import io.github.ranxian.muguang.model.BaseResponse
 import io.github.ranxian.muguang.model.DeviceInfo
+import io.github.ranxian.muguang.model.LaundryDevice
 import io.github.ranxian.muguang.model.OrderLastBean
+import io.github.ranxian.muguang.model.WashArea
 import io.github.ranxian.muguang.model.WasherMode
 import io.github.ranxian.muguang.model.WasherSession
 import io.github.ranxian.muguang.model.WasherStatus
@@ -180,4 +185,77 @@ object WasherController {
         }
         return null
     }
+
+    // ── 洗衣房：楼栋 / 楼层 / 设备清单（官方「附近设备」页的数据源） ──
+
+    /**
+     * 楼栋（`markId=2`）或某栋的楼层（`markId=3`）。
+     * 空列表 = 服务端确认没有数据；失败见 [LaundryList] 的两种结局。
+     */
+    suspend fun washAreas(markId: Int, areaId: Long = 0, buildingId: Long = 0): LaundryList<WashArea> =
+        when (val result = laundryList<WashArea>("洗衣房清单（markId=$markId building=$buildingId）") {
+            NetworkModule.apiService.getWashAreasSafe(markId, areaId, buildingId)
+        }) {
+            is LaundryList.Ok -> LaundryList.Ok(result.items.filter { it.label.isNotBlank() })
+            is LaundryList.Rejected, is LaundryList.Unreachable -> result
+        }
+
+    /**
+     * 某一层的洗衣类设备（洗衣机 / 烘干机 / 洗鞋机），带机器真实阶段。
+     *
+     * 同一层只取一页（`pageSize=50`，一层的设备远不到这个数）。按「类型 → 名称」排序，
+     * 服务端的顺序是乱的（实测 101、103、洗鞋、102）。
+     * 没拿到时调用方要保留上一次的清单，不能当成「没有设备」。
+     */
+    suspend fun floorDevices(areaId: Long, buildingId: Long, floorId: Long): LaundryList<LaundryDevice> =
+        when (val result = laundryList<LaundryDevice>("楼层设备清单（$areaId/$buildingId/$floorId）") {
+            NetworkModule.apiService.getLaundryDevicesSafe(areaId, buildingId, floorId)
+        }) {
+            is LaundryList.Ok -> LaundryList.Ok(sortLaundry(result.items))
+            is LaundryList.Rejected, is LaundryList.Unreachable -> result
+        }
+
+    /** 一次清单请求：成功交出数据（可能为空），服务端拒绝和网络异常分开报 */
+    private suspend inline fun <T> laundryList(
+        what: String,
+        block: () -> BaseResponse<List<T>>
+    ): LaundryList<T> {
+        return try {
+            val resp = block()
+            if (resp.success || resp.errorCode == 0) {
+                LaundryList.Ok(resp.data.orEmpty())
+            } else {
+                AppLogger.w("$what 失败：${resp.errorCode} ${resp.displayMessage}")
+                LaundryList.Rejected
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("$what 异常：${e.message}")
+            LaundryList.Unreachable
+        }
+    }
+
+    private fun sortLaundry(devices: List<LaundryDevice>): List<LaundryDevice> =
+        devices.sortedWith(compareBy({ laundryTypeOrder(it.childTypeId) }, { it.deviceName }, { it.deviceId }))
+}
+
+/**
+ * 清单请求的两种失败必须分开处理：
+ * - [Rejected]：服务端明确回了错误码（学校没开通这个接口 / 会话失效）。重试没有意义，
+ *   先把入口藏起来，过一阵再探一次（万一只是服务端抽风）；
+ * - [Unreachable]：网络 / 解析异常。入口要保留，下一次打开照常重试——
+ *   启动时断了一下网就整个会话看不到洗衣房，是以前的真实行为。
+ */
+sealed class LaundryList<out T> {
+    data class Ok<T>(val items: List<T>) : LaundryList<T>()
+    object Rejected : LaundryList<Nothing>()
+    object Unreachable : LaundryList<Nothing>()
+}
+
+/** 清单里的类型顺序：洗衣机 → 烘干机 → 洗鞋机（没给子类编号的排最前，和洗衣机同组） */
+internal fun laundryTypeOrder(childTypeId: Int): Int = when (childTypeId) {
+    2 -> 1
+    3 -> 2
+    else -> 0
 }

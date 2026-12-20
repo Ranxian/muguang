@@ -31,6 +31,18 @@ import io.github.ranxian.muguang.ui.theme.inkOnFill
 import io.github.ranxian.muguang.utils.BackgroundManager
 import io.github.ranxian.muguang.utils.BackgroundState
 
+/**
+ * 使用页的计时主视觉：`03:12`，超过一小时 `1:02:05`。
+ * 和洗衣时间块（`BoundWasherState.paddedClock`）同一个写法，两处的时长读起来一致。
+ */
+internal fun showerClock(sec: Int): String {
+    val total = sec.coerceAtLeast(0)
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+}
+
 @Composable
 fun ShowerScreen(
     emoji: String,
@@ -44,9 +56,6 @@ fun ShowerScreen(
     onMinimizeClick: () -> Unit = {}
 ) {
     BackHandler(onBack = onMinimizeClick)
-    val minutes = elapsedSec / 60
-    val seconds = elapsedSec % 60
-    val timeText = if (minutes > 0) "${minutes}分${seconds}秒" else "${seconds}秒"
 
     // 使用页是否套用了自定义背景
     val customBg = BackgroundState.config(BackgroundManager.SCOPE_SHOWER).enabled
@@ -103,7 +112,9 @@ fun ShowerScreen(
 
             Spacer(Modifier.height(32.dp))
 
-            // 预扣金额卡片
+            // 计时卡片。已用时长是使用页最该一眼看到的东西——以前「已预扣」是 18sp 的大字，
+            // 计时只是它底下一颗 16sp 的小胶囊，每次都要在页面中段找那个数。
+            // 现在计时当主视觉（等宽数位、每秒跳不抖），预扣金额退成下面的一行小字。
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = cardShape(),
@@ -116,34 +127,23 @@ fun ShowerScreen(
                 shadowElevation = 0.dp // 去掉阴影：半透明卡片叠在光晕上时阴影会显脏
             ) {
                 Column(
-                    modifier = Modifier.padding(20.dp),
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("已预扣 ¥$remaining", fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold, color = AppColors.Accent)
+                    Text("已用", style = Design.type.caption, color = AppColors.TextSecondary)
                     Spacer(Modifier.height(4.dp))
+                    Text(
+                        showerClock(elapsedSec),
+                        // number 令牌自带等宽数位：每秒跳的时候「1」和「8」一样宽
+                        style = Design.type.number.copy(fontSize = 46.sp, lineHeight = 46.sp * 1.12f),
+                        fontWeight = FontWeight.Bold,
+                        color = AppColors.TextPrimary
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text("已预扣 ¥$remaining", fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold, color = AppColors.Accent)
+                    Spacer(Modifier.height(2.dp))
                     Text("计费以热水器显示为准", fontSize = 12.sp, color = AppColors.TextSecondary)
-                }
-            }
-
-            Spacer(Modifier.height(24.dp))
-
-            // 计时器
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(AppColors.Card.copy(alpha = 0.6f)),
-                shape = RoundedCornerShape(12.dp),
-                color = Color.Transparent // 背景已由 Modifier 绘制，避免 Surface 默认的不透明底色盖住
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("⏱", fontSize = 18.sp)
-                    Spacer(Modifier.width(8.dp))
-                    Text("已用 $timeText", fontSize = 16.sp,
-                        fontWeight = FontWeight.Medium, color = AppColors.TextPrimary)
                 }
             }
 
